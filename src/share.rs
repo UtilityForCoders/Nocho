@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,6 +53,7 @@ pub const MAX_TEXT: usize = 256 * 1024;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[derive(Clone)]
 pub enum Payload {
     Files(Vec<PathBuf>),
     Text(String),
@@ -387,7 +389,63 @@ fn copy_exact(source: impl Read, dest: &mut impl Write, size: u64) -> Result<()>
     Ok(())
 }
 
+/// Lo que el envío informa mientras avanza y cómo se cancela desde la isla.
+pub struct Transfer<'a> {
+    /// (bytes enviados, bytes totales), cada vez que sale un bloque.
+    pub progress: &'a dyn Fn(u64, u64),
+    /// Puesto en `true`, el envío se corta en el próximo bloque.
+    pub cancel: &'a AtomicBool,
+}
+
+/// Envía `payload` sin informar el avance (las pruebas).
+#[cfg(test)]
 pub fn send(store: &Store, peer: Peer, payload: Payload) -> Result<()> {
+    send_with(
+        store,
+        peer,
+        payload,
+        &Transfer {
+            progress: &|_, _| {},
+            cancel: &AtomicBool::new(false),
+        },
+    )
+}
+
+/// Tamaño de cada bloque del envío: el avance se informa al terminar cada uno.
+const CHUNK: usize = 256 * 1024;
+
+/// Copia `size` bytes de `source` en bloques, informando el avance y atendiendo la cancelación.
+fn copy_reporting(
+    mut source: impl Read,
+    dest: &mut impl Write,
+    size: u64,
+    sent: &mut u64,
+    total: u64,
+    transfer: &Transfer,
+) -> Result<()> {
+    let mut buffer = vec![0; CHUNK.min(size.max(1) as usize)];
+    let mut left = size;
+    while left > 0 {
+        if transfer.cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        let want = buffer.len().min(left as usize);
+        let read = source.read(&mut buffer[..want])?;
+        if read == 0 {
+            return Err("La transferencia se interrumpió o el archivo cambió.".into());
+        }
+        dest.write_all(&buffer[..read])?;
+        left -= read as u64;
+        *sent += read as u64;
+        (transfer.progress)(*sent, total);
+    }
+    Ok(())
+}
+
+/// Mensaje del envío cortado desde la isla: no se muestra como un error.
+pub const CANCELLED: &str = "Envío cancelado.";
+
+pub fn send_with(store: &Store, peer: Peer, payload: Payload, transfer: &Transfer) -> Result<()> {
     if store.known(&peer.certificate).is_none() {
         return Err("Vincula este equipo antes de enviarle contenido.".into());
     }
@@ -464,8 +522,11 @@ pub fn send(store: &Store, peer: Peer, payload: Payload) -> Result<()> {
         return Err("El destinatario rechazó el envío o se agotó el tiempo.".into());
     }
     stream.sock.allow(TRANSFER_TIME, IO_TIME);
+    let total = offer.entries.iter().map(|entry| entry.bytes).sum();
+    let mut sent = 0;
+    (transfer.progress)(0, total);
     for (entry, source) in offer.entries.iter().zip(sources) {
-        copy_exact(source, &mut stream, entry.bytes)?;
+        copy_reporting(source, &mut stream, entry.bytes, &mut sent, total, transfer)?;
     }
     stream.flush()?;
     stream.read_exact(&mut answer)?;

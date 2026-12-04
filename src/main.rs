@@ -7,6 +7,7 @@ mod autostart;
 mod backdrop;
 mod battery;
 mod color_picker;
+mod drop_target;
 mod frame_wait;
 mod fullscreen;
 mod hotkey;
@@ -375,7 +376,10 @@ fn main() -> Result<()> {
         with_app(|app| {
             hotkey::register(hwnd, app.settings.hotkey);
         });
-        DragAcceptFiles(hwnd, true);
+        // Arrastrar y soltar de OLE avisa antes de soltar; si no se puede, al menos se suelta.
+        if !drop_target::register(hwnd) {
+            DragAcceptFiles(hwnd, true);
+        }
         share_ui::init(hwnd);
 
         let mut msg = MSG::default();
@@ -1948,11 +1952,11 @@ impl App {
                 self.presence.value,
                 self.shape(),
             );
-            if let Some(hit) = workspace::hit_test(bounds, self.scale, self.page, x, y) {
+            if let Some(hit) = workspace::hit_test(bounds, self.scale, &self.layout(), x, y) {
                 return Some(hit);
             }
         }
-        if self.page == workspace::Page::Share {
+        if self.page != workspace::Page::Music {
             return None;
         }
         let media = self.media.as_ref()?;
@@ -1989,7 +1993,13 @@ impl App {
         let workspace_hover = hit.filter(|hit| {
             matches!(
                 hit,
-                Hit::Tab(_) | Hit::Share(_) | Hit::Battery | Hit::Update
+                Hit::Tab(_)
+                    | Hit::Share(_)
+                    | Hit::Battery
+                    | Hit::Update
+                    | Hit::Output
+                    | Hit::Quick(_)
+                    | Hit::Timer(_)
             )
         });
         if (self.workspace_hover == Some(Hit::Battery)) != (workspace_hover == Some(Hit::Battery)) {
@@ -2371,7 +2381,78 @@ impl App {
             notice: self.notice_spring.value,
             empty_music: self.page == workspace::Page::Music && self.media.is_none(),
             share: self.page == workspace::Page::Share,
+            timer: self.page == workspace::Page::Timer,
         }
+    }
+
+    /// Qué botones hay en la cabecera y en la página abierta.
+    fn layout(&self) -> workspace::Layout {
+        let share = (self.page == workspace::Page::Share).then(share_ui::panel_state);
+        workspace::Layout {
+            page: self.page,
+            empty_music: self.media.is_none(),
+            indicators_w: island::indicators_width(island::Indicators {
+                battery: self.battery_visible,
+                update: self.update.is_some(),
+                ..island::Indicators::default()
+            }),
+            output: self.media.is_some() && self.audio_device.is_some(),
+            sending: share.as_ref().is_some_and(|s| s.sending),
+            failed: share.as_ref().is_some_and(|s| s.failed.is_some()),
+            dragging: share.as_ref().is_some_and(|s| s.drag.is_some()),
+            timer_running: self.timer.is_some(),
+        }
+    }
+
+    /// La cuenta en marcha para la página del temporizador y el atajo sin música.
+    fn timer_view(&self) -> Option<workspace::TimerView> {
+        let timer = self.timer?;
+        let now = Instant::now();
+        let clock = timer::clock(timer.remaining(now).unwrap_or_else(|| timer.elapsed(now)));
+        let status = timer.status(now);
+        let caption = status.split(" · ").next().unwrap_or_default().to_string();
+        Some(workspace::TimerView { clock, caption })
+    }
+
+    /// Un botón de la página del temporizador.
+    fn timer_action(&mut self, action: workspace::TimerAction) {
+        use workspace::TimerAction;
+        let now = Instant::now();
+        match action {
+            TimerAction::Minutes(minutes) => {
+                self.start_timer(timer::Timer::countdown(minutes, now))
+            }
+            TimerAction::Custom => {
+                let minutes = self.settings.timer_minutes;
+                self.start_timer(timer::Timer::countdown(minutes, now))
+            }
+            TimerAction::Stopwatch => self.start_timer(timer::Timer::stopwatch(now)),
+            TimerAction::Pomodoro => self.start_timer(timer::Timer::pomodoro(now)),
+            TimerAction::Stop => self.stop_timer(),
+        }
+        self.redraw();
+    }
+
+    /// Clic en un botón de la isla; devuelve lo que hay que hacer fuera de `with_app`.
+    fn click(&mut self, hit: Option<Hit>) -> Deferred {
+        match hit {
+            Some(Hit::Tab(page)) => self.select_page(page),
+            Some(Hit::Share(action)) => return Deferred::Share(action),
+            Some(Hit::Button(button)) => self.press(button),
+            Some(Hit::Seek(fraction)) => self.seek(fraction),
+            Some(Hit::Cover) => media::next_session(),
+            Some(Hit::Battery) | None => {}
+            Some(Hit::Update) => return Deferred::Update(self.update.clone()),
+            Some(Hit::Output) => return Deferred::IslandMenu,
+            Some(Hit::Quick(workspace::Quick::Timer)) => self.select_page(workspace::Page::Timer),
+            Some(Hit::Quick(workspace::Quick::Share)) => self.select_page(workspace::Page::Share),
+            Some(Hit::Quick(workspace::Quick::Water)) => {
+                self.drink();
+                self.redraw();
+            }
+            Some(Hit::Timer(action)) => self.timer_action(action),
+        }
+        Deferred::None
     }
 
     /// Dibuja el cuadro actual y dice qué sigue moviéndose.
@@ -2661,19 +2742,29 @@ impl App {
                     self.presence.value,
                     shape,
                 );
-                let panel = if self.page == workspace::Page::Share {
+                let panel = if self.page == workspace::Page::Share
+                    || (self.page == workspace::Page::Music && self.media.is_none())
+                {
                     share_ui::panel_state()
                 } else {
                     workspace::ShareState::default()
+                };
+                self.water.refresh();
+                let view = workspace::View {
+                    layout: self.layout(),
+                    output: self.audio_device.as_deref().unwrap_or_default(),
+                    share: &panel,
+                    timer: self.timer_view(),
+                    water: self.water.progress(self.settings.water_goal_ml),
+                    custom_minutes: self.settings.timer_minutes,
                 };
                 let labels = workspace::draw(
                     &mut self.surface.pixmap,
                     bounds,
                     self.scale,
                     alpha,
-                    self.page,
                     self.workspace_hover,
-                    &panel,
+                    &view,
                     self.settings.island_color,
                 );
                 // El volumen se ve sobre el separador de la cabecera, en cualquier página.
@@ -2771,6 +2862,19 @@ impl App {
         } else {
             None
         };
+        // Con la página del temporizador abierta, la cuenta se redibuja cada segundo.
+        if let (true, Some(timer)) = (
+            self.visible && self.page == workspace::Page::Timer && self.spring.value > 0.5,
+            self.timer,
+        ) {
+            let now = Instant::now();
+            let into = match timer.remaining(now) {
+                Some(left) => left.as_millis() % 1000,
+                None => 1000 - timer.elapsed(now).as_millis() % 1000,
+            } as u32;
+            let wake = if into == 0 { 1000 } else { into }.clamp(frame_ms, 1000);
+            lyric_ms = Some(lyric_ms.map_or(wake, |ms: u32| ms.min(wake)));
+        }
         // Sin verso que mostrar, la píldora lleva la cuenta del temporizador. Cambia una vez
         // por minuto: hasta entonces no hace falta ningún cuadro.
         let timer_text = self
@@ -3253,6 +3357,42 @@ fn finish_install(hwnd: HWND) {
     }
 }
 
+/// Lo que un clic deja pendiente para después de soltar el estado de la app: puede abrir
+/// diálogos o menús con su propio bucle de mensajes, o cerrar la ventana.
+enum Deferred {
+    None,
+    Share(workspace::ShareAction),
+    Update(Option<update::Update>),
+    IslandMenu,
+}
+
+/// Clic derecho sobre la isla, o el botón de la salida de audio: el menú de la isla.
+fn show_island_menu(hwnd: HWND) {
+    let mut app_id = None;
+    let mut is_centered = true;
+    let mut pinned_expanded = false;
+    let mut water = None;
+    with_app(|app| {
+        if (app.visible || app.edge_strip()) && app.notice.is_none() {
+            app_id = app.media.as_ref().map(|m| m.app_id.clone());
+            is_centered = app.settings.offset_x == 0;
+            pinned_expanded = app.settings.pinned_expanded;
+        }
+        if app.settings.water_reminders {
+            app.water.refresh();
+            let progress = app.water.progress(app.settings.water_goal_ml);
+            water = Some(format!("Anotar vaso de agua · {progress}"));
+        }
+    });
+    open_island_menu(
+        hwnd,
+        app_id.as_deref(),
+        is_centered,
+        pinned_expanded,
+        water.as_deref(),
+    );
+}
+
 /// Menú contextual sobre la isla: opciones de salida de audio y centrar en la pantalla.
 /// Va fuera de `with_app`: el menú corre su propio bucle de mensajes.
 fn open_island_menu(
@@ -3386,6 +3526,33 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             share_ui::drop_files(hwnd, HDROP(wparam.0 as _));
             LRESULT(0)
         }
+        drop_target::WM_DRAG_FILES => {
+            let entering = wparam.0 > 0;
+            share_ui::set_drag(entering.then(drop_target::dragged));
+            with_app(|app| {
+                if entering {
+                    app.reveal();
+                    app.select_page(workspace::Page::Share);
+                    app.set_hovered(true);
+                } else {
+                    app.restore_hover_tracking();
+                }
+                app.update_expansion();
+                app.redraw();
+            });
+            LRESULT(0)
+        }
+        drop_target::WM_DROP_FILES => {
+            let files = drop_target::take_dropped();
+            with_app(|app| {
+                app.reveal();
+                app.select_page(workspace::Page::Share);
+                app.set_hovered(true);
+                app.update_expansion();
+            });
+            share_ui::send_files(hwnd, files);
+            LRESULT(0)
+        }
         share_ui::WM_SHARE_MENU => {
             share_ui::open(hwnd);
             LRESULT(0)
@@ -3484,8 +3651,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             let (x, y) = mouse_pos(lparam);
             // La actualización se aplica fuera de `with_app`: puede cerrar la ventana, y su
             // WM_DESTROY necesita el estado de la app libre.
-            let mut pending = None;
-            let mut share_action = None;
+            let mut deferred = Deferred::None;
             with_app(|app| {
                 if std::mem::take(&mut app.centering_double_click) {
                     unsafe {
@@ -3519,16 +3685,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         app.update_expansion();
                         return;
                     }
-                    match drag.pending_hit {
-                        Some(Hit::Tab(page)) => app.select_page(page),
-                        Some(Hit::Share(action)) => share_action = Some(action),
-                        Some(Hit::Button(button)) => app.press(button),
-                        Some(Hit::Seek(fraction)) => app.seek(fraction),
-                        Some(Hit::Cover) => media::next_session(),
-                        Some(Hit::Battery) => {}
-                        Some(Hit::Update) => pending = app.update.clone(),
-                        None => {}
-                    }
+                    deferred = app.click(drag.pending_hit);
                     return;
                 }
                 if app.dragging.is_some() {
@@ -3539,50 +3696,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     app.notice_clicked();
                     return;
                 }
-                match app.hit_at(x, y) {
-                    Some(Hit::Tab(page)) => app.select_page(page),
-                    Some(Hit::Share(action)) => share_action = Some(action),
-                    Some(Hit::Button(button)) => app.press(button),
-                    Some(Hit::Seek(fraction)) => app.seek(fraction),
-                    Some(Hit::Cover) => media::next_session(),
-                    Some(Hit::Battery) => {}
-                    Some(Hit::Update) => pending = app.update.clone(),
-                    None => {}
-                }
+                let hit = app.hit_at(x, y);
+                deferred = app.click(hit);
             });
-            if let Some(action) = share_action {
-                share_ui::perform(hwnd, action);
-            }
-            if pending.is_some() {
-                apply_update(pending.as_ref());
+            match deferred {
+                Deferred::Share(action) => share_ui::perform(hwnd, action),
+                Deferred::Update(pending) => apply_update(pending.as_ref()),
+                Deferred::IslandMenu => show_island_menu(hwnd),
+                Deferred::None => {}
             }
             LRESULT(0)
         }
         // Clic derecho sobre la isla: opciones de salida de audio y centrar en pantalla.
         WM_RBUTTONUP => {
-            let mut app_id = None;
-            let mut is_centered = true;
-            let mut pinned_expanded = false;
-            let mut water = None;
-            with_app(|app| {
-                if (app.visible || app.edge_strip()) && app.notice.is_none() {
-                    app_id = app.media.as_ref().map(|m| m.app_id.clone());
-                    is_centered = app.settings.offset_x == 0;
-                    pinned_expanded = app.settings.pinned_expanded;
-                }
-                if app.settings.water_reminders {
-                    app.water.refresh();
-                    let progress = app.water.progress(app.settings.water_goal_ml);
-                    water = Some(format!("Anotar vaso de agua · {progress}"));
-                }
-            });
-            open_island_menu(
-                hwnd,
-                app_id.as_deref(),
-                is_centered,
-                pinned_expanded,
-                water.as_deref(),
-            );
+            show_island_menu(hwnd);
             LRESULT(0)
         }
         WM_ANIM_TICK => {
@@ -4357,13 +4484,13 @@ mod tests {
                 app.shape(),
             );
             let (tab_x, tab_y) =
-                workspace::tab_center(workspace::Page::Music, bounds.3 / app.scale);
+                workspace::tab_center(workspace::Page::Share, workspace::Page::Music);
             assert!(
                 app.hit_at(bounds.0 + tab_x * app.scale, bounds.1 + tab_y * app.scale)
                     == Some(Hit::Tab(workspace::Page::Music))
             );
             assert!(
-                app.hit_at(bounds.0 + 70.0 * app.scale, bounds.1 + 80.0 * app.scale)
+                app.hit_at(bounds.0 + 90.0 * app.scale, bounds.1 + 174.0 * app.scale)
                     == Some(Hit::Share(workspace::ShareAction::Files))
             );
             app.battery_visible = true;
@@ -4379,14 +4506,13 @@ mod tests {
                 windows_cached: false,
                 detail: String::new(),
             });
-            // En Compartir no hay indicadores: su primera fila es el selector de dispositivo.
+            // La batería va en la cabecera de todas las páginas, contra el borde derecho.
             assert!(
                 app.hit_at(
-                    bounds.0 + bounds.2 - 24.0 * app.scale,
-                    bounds.1 + 31.0 * app.scale
-                ) != Some(Hit::Battery)
+                    bounds.0 + bounds.2 - 26.0 * app.scale,
+                    bounds.1 + workspace::header_center_y() * app.scale
+                ) == Some(Hit::Battery)
             );
-            // Sin música, la batería va al final de la única fila.
             app.select_page(workspace::Page::Music);
             let bounds = island::backdrop_geometry(
                 app.surface.width as f32,
@@ -4398,8 +4524,8 @@ mod tests {
             );
             assert!(
                 app.hit_at(
-                    bounds.0 + bounds.2 - 30.0 * app.scale,
-                    bounds.1 + bounds.3 / 2.0
+                    bounds.0 + bounds.2 - 26.0 * app.scale,
+                    bounds.1 + workspace::header_center_y() * app.scale
                 ) == Some(Hit::Battery)
             );
             app.low_battery_devices = app.battery_devices.clone();
@@ -4858,6 +4984,255 @@ mod tests {
                 println!("{name}: {ms:.3} ms por cuadro");
             }
             let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// Dibuja cada página de la isla, con sus textos, y la guarda como BMP en la carpeta de
+    /// `NOCHO_CAPTURAS` (se ignora por defecto: sirve para revisar el diseño a ojo).
+    #[test]
+    #[ignore]
+    fn capturar_paginas() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("NOCHO_CAPTURAS").unwrap_or_else(|_| "capturas".into()),
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        let scale = 1.5;
+        let (lw, lh) = island::window_size();
+        let (w, h) = ((lw * scale).ceil() as u32, (lh * scale).ceil() as u32);
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let mut text = TextRenderer::new(scale).unwrap();
+        let color = crate::settings::IslandColor::default();
+        let player = |shuffle| island::Controls {
+            playing: true,
+            hovered: None,
+            seek_hover: None,
+            accent: [240, 160, 112],
+            progress: Some(0.41),
+            sessions: (0, 2),
+            cover_hovered: false,
+            pressed: None,
+            levels: Some([0.4, 0.9, 0.6, 1.0]),
+            lyrics_active: true,
+            lyrics_available: true,
+            shuffle: Some(shuffle),
+            repeat: Some(media::Repeat::Track),
+        };
+        let share_idle = workspace::ShareState {
+            receiving: true,
+            device_name: "V16JHON".into(),
+            online: true,
+            unread: 2,
+            ..Default::default()
+        };
+        let share_sending = workspace::ShareState {
+            device_name: "V16JHON".into(),
+            receiving: true,
+            sending: true,
+            items: 3,
+            progress: Some(0.64),
+            ..Default::default()
+        };
+        let share_failed = workspace::ShareState {
+            device_name: "V16JHON".into(),
+            failed: Some("El equipo no respondió a la búsqueda.".into()),
+            ..Default::default()
+        };
+        let share_drag = workspace::ShareState {
+            device_name: "V16JHON".into(),
+            receiving: true,
+            drag: Some((3, 12 * 1024 * 1024)),
+            ..Default::default()
+        };
+        struct Case<'a> {
+            name: &'a str,
+            page: workspace::Page,
+            media: bool,
+            lyrics: bool,
+            share: &'a workspace::ShareState,
+            timer: bool,
+        }
+        let cases = [
+            Case {
+                name: "musica",
+                page: workspace::Page::Music,
+                media: true,
+                lyrics: true,
+                share: &share_idle,
+                timer: false,
+            },
+            Case {
+                name: "musica-sin-letra",
+                page: workspace::Page::Music,
+                media: true,
+                lyrics: false,
+                share: &share_idle,
+                timer: false,
+            },
+            Case {
+                name: "sin-musica",
+                page: workspace::Page::Music,
+                media: false,
+                lyrics: false,
+                share: &share_idle,
+                timer: false,
+            },
+            Case {
+                name: "compartir",
+                page: workspace::Page::Share,
+                media: true,
+                lyrics: false,
+                share: &share_idle,
+                timer: false,
+            },
+            Case {
+                name: "compartir-enviando",
+                page: workspace::Page::Share,
+                media: true,
+                lyrics: false,
+                share: &share_sending,
+                timer: false,
+            },
+            Case {
+                name: "compartir-fallo",
+                page: workspace::Page::Share,
+                media: true,
+                lyrics: false,
+                share: &share_failed,
+                timer: false,
+            },
+            Case {
+                name: "compartir-arrastre",
+                page: workspace::Page::Share,
+                media: true,
+                lyrics: false,
+                share: &share_drag,
+                timer: false,
+            },
+            Case {
+                name: "temporizador",
+                page: workspace::Page::Timer,
+                media: true,
+                lyrics: false,
+                share: &share_idle,
+                timer: false,
+            },
+            Case {
+                name: "temporizador-en-marcha",
+                page: workspace::Page::Timer,
+                media: true,
+                lyrics: false,
+                share: &share_idle,
+                timer: true,
+            },
+        ];
+        for case in cases {
+            let mut surface = Surface::new(w, h).unwrap();
+            surface.clear(surface.full());
+            let shape = island::Shape {
+                lyrics: if case.lyrics { 1.0 } else { 0.0 },
+                empty_music: case.page == workspace::Page::Music && !case.media,
+                share: case.page == workspace::Page::Share,
+                timer: case.page == workspace::Page::Timer,
+                ..Default::default()
+            };
+            let indicators = island::Indicators {
+                battery: true,
+                ..Default::default()
+            };
+            let mut areas = island::draw(
+                &mut surface.pixmap,
+                scale,
+                1.0,
+                1.0,
+                shape,
+                case.media.then(|| player(true)),
+                indicators,
+                None,
+                None,
+                None,
+                0.0,
+                case.media.then(|| island::TimeInfo {
+                    current: "1:24".into(),
+                    remaining: "-2:01".into(),
+                }),
+                case.lyrics.then(|| island::LyricsInfo {
+                    lines: vec![
+                        (-1, "Verso anterior de la canción".into()),
+                        (0, "El verso que se canta ahora".into()),
+                        (1, "Y el verso que viene después".into()),
+                    ],
+                    shift: 0.0,
+                    sung: Some(12.0),
+                    status: None,
+                }),
+                false,
+                color,
+                case.page,
+            )
+            .unwrap();
+            let bounds = island::backdrop_geometry(w as f32, h as f32, scale, 1.0, 1.0, shape);
+            let view = workspace::View {
+                layout: workspace::Layout {
+                    page: case.page,
+                    empty_music: !case.media,
+                    indicators_w: island::indicators_width(indicators),
+                    output: case.media,
+                    sending: case.share.sending,
+                    failed: case.share.failed.is_some(),
+                    dragging: case.share.drag.is_some(),
+                    timer_running: case.timer,
+                },
+                output: "Audífonos (WH-1000XM4)",
+                share: case.share,
+                timer: case.timer.then(|| workspace::TimerView {
+                    clock: "12:34".into(),
+                    caption: "Temporizador".into(),
+                }),
+                water: "750 de 2000 ml".into(),
+                custom_minutes: 20,
+            };
+            let labels =
+                workspace::draw(&mut surface.pixmap, bounds, scale, 1.0, None, &view, color);
+            areas.labels.extend(labels);
+            surface.copy_to_dib();
+            text.draw(
+                surface.dib(),
+                w,
+                h,
+                (0, 0, w, h),
+                &areas,
+                if case.media {
+                    "Título de la canción"
+                } else {
+                    ""
+                },
+                if case.media { "Artista · Álbum" } else { "" },
+                0.0,
+            );
+            // BMP de 32 bits, de abajo hacia arriba, sobre un fondo gris de escritorio.
+            let mut file = Vec::new();
+            let size = 54 + w * h * 4;
+            file.extend(b"BM");
+            file.extend(size.to_le_bytes());
+            file.extend([0u8; 4]);
+            file.extend(54u32.to_le_bytes());
+            file.extend(40u32.to_le_bytes());
+            file.extend((w as i32).to_le_bytes());
+            file.extend((h as i32).to_le_bytes());
+            file.extend(1u16.to_le_bytes());
+            file.extend(32u16.to_le_bytes());
+            file.extend([0u8; 24]);
+            let dib = surface.dib().to_vec();
+            for y in (0..h as usize).rev() {
+                for px in dib[y * w as usize * 4..(y + 1) * w as usize * 4].chunks(4) {
+                    let a = px[3] as u32;
+                    for &c in &px[..3] {
+                        file.push((c as u32 + 52 * (255 - a) / 255) as u8);
+                    }
+                    file.push(255);
+                }
+            }
+            std::fs::write(dir.join(format!("{}.bmp", case.name)), file).unwrap();
         }
     }
 
