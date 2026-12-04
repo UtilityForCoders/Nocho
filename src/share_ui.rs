@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -44,6 +45,8 @@ enum Event {
     Devices(Search, std::result::Result<Vec<Peer>, String>),
     Discovery(std::result::Result<Vec<Peer>, String>),
     Sent(std::result::Result<(), String>),
+    /// (bytes enviados, bytes totales) del envío en curso.
+    Progress(u64, u64),
     Paired(std::result::Result<(), String>),
     ConfirmPair {
         name: String,
@@ -70,6 +73,18 @@ struct Ui {
     status: String,
     modal: bool,
     inbox: VecDeque<PendingMessage>,
+    /// Avance del envío en curso: (bytes enviados, totales). `None` mientras espera respuesta.
+    progress: Option<(u64, u64)>,
+    /// Cuántos archivos lleva el envío en curso (texto o imagen copiada cuentan como uno).
+    items: usize,
+    /// Puesto en `true` desde la isla, corta el envío en curso.
+    cancel_send: Arc<AtomicBool>,
+    /// Lo último que se intentó enviar, para "Reintentar" si falló.
+    last_payload: Option<Payload>,
+    /// El último envío falló: por qué, en pocas palabras.
+    failed: Option<String>,
+    /// Archivos que se están arrastrando sobre la isla: (cantidad, bytes).
+    drag: Option<(usize, u64)>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -89,7 +104,7 @@ enum PendingContent {
 thread_local! {
     static UI: RefCell<Ui> = {
         let (tx, rx) = mpsc::channel();
-        RefCell::new(Ui { tx, rx, store: None, pairing: Arc::new(share::Pairing::default()), cancel: None, service_id: 0, receive_code: None, peers: Vec::new(), peer_seen: BTreeMap::new(), selected: None, sending: false, accepting: false, status: String::new(), modal: false, inbox: load_inbox() })
+        RefCell::new(Ui { tx, rx, store: None, pairing: Arc::new(share::Pairing::default()), cancel: None, service_id: 0, receive_code: None, peers: Vec::new(), peer_seen: BTreeMap::new(), selected: None, sending: false, accepting: false, status: String::new(), modal: false, inbox: load_inbox(), progress: None, items: 0, cancel_send: Arc::new(AtomicBool::new(false)), last_payload: None, failed: None, drag: None })
     };
 }
 
@@ -195,14 +210,27 @@ pub fn panel_state() -> crate::workspace::ShareState {
                 .iter()
                 .find(|device| device.certificate == *certificate)
         });
+        let online = selected.is_some_and(|device| {
+            ui.peers
+                .iter()
+                .any(|peer| peer.certificate.as_ref() == device.certificate.as_slice())
+        });
         crate::workspace::ShareState {
             receiving: ui.cancel.is_some(),
             device_name: selected
                 .map(|device| device.display_name().to_owned())
                 .unwrap_or_default(),
+            online,
             busy: ui.sending || ui.accepting || ui.modal,
             status: ui.status.clone(),
             unread: ui.inbox.len(),
+            sending: ui.sending && ui.last_payload.is_some(),
+            progress: ui
+                .progress
+                .map(|(sent, total)| sent as f32 / total.max(1) as f32),
+            items: ui.items,
+            failed: ui.failed.clone().filter(|_| !ui.sending),
+            drag: ui.drag,
         }
     })
 }
@@ -243,6 +271,22 @@ fn select_device(hwnd: HWND) {
 /// Las acciones del panel se ejecutan fuera del préstamo de App: los diálogos procesan mensajes.
 pub fn perform(hwnd: HWND, action: crate::workspace::ShareAction) {
     use crate::workspace::ShareAction;
+    match action {
+        ShareAction::Cancel => {
+            UI.with_borrow(|ui| ui.cancel_send.store(true, Ordering::Relaxed));
+            notify("Cancelando el envío…");
+            return;
+        }
+        ShareAction::Dismiss => {
+            UI.with_borrow_mut(|ui| {
+                ui.failed = None;
+                ui.status.clear();
+            });
+            crate::with_app(|app| app.redraw());
+            return;
+        }
+        _ => {}
+    }
     if UI.with_borrow(|ui| ui.sending || ui.accepting || ui.modal) {
         notify("Termina primero la solicitud actual.");
         return;
@@ -268,6 +312,11 @@ pub fn perform(hwnd: HWND, action: crate::workspace::ShareAction) {
         ShareAction::Device => select_device(hwnd),
         ShareAction::Inbox => open_received(hwnd),
         ShareAction::Receiving => set_receiving(hwnd, !receiving_enabled()),
+        ShareAction::Retry => match UI.with_borrow(|ui| ui.last_payload.clone()) {
+            Some(payload) => start_send(hwnd, payload),
+            None => notify("No hay nada que reintentar."),
+        },
+        ShareAction::Cancel | ShareAction::Dismiss => {}
     }
     crate::with_app(|app| app.redraw());
 }
@@ -359,6 +408,21 @@ pub fn drop_files(hwnd: HWND, drop: HDROP) {
     }
 }
 
+/// Archivos que se están arrastrando sobre la isla (`None` al salir o soltar).
+pub fn set_drag(drag: Option<(usize, u64)>) {
+    UI.with_borrow_mut(|ui| ui.drag = drag);
+}
+
+/// Archivos soltados sobre la isla con arrastrar y soltar de OLE.
+pub fn send_files(hwnd: HWND, files: Vec<PathBuf>) {
+    set_drag(None);
+    if (1..=share::MAX_ITEMS).contains(&files.len()) {
+        start_send(hwnd, Payload::Files(files));
+    } else {
+        notify("Arrastra entre 1 y 20 archivos.");
+    }
+}
+
 fn choose_files(hwnd: HWND) -> Result<Option<Vec<PathBuf>>> {
     unsafe {
         let dialog: IFileOpenDialog =
@@ -440,19 +504,28 @@ fn start_send(hwnd: HWND, payload: Payload) {
         notify("Elige primero un dispositivo vinculado.");
         return;
     };
+    let items = match &payload {
+        Payload::Files(files) => files.len(),
+        _ => 1,
+    };
     let started = UI.with_borrow_mut(|ui| {
         if ui.sending || ui.accepting {
-            return false;
+            return None;
         }
         ui.sending = true;
-        true
+        ui.progress = None;
+        ui.items = items;
+        ui.failed = None;
+        ui.last_payload = Some(payload.clone());
+        ui.cancel_send.store(false, Ordering::Relaxed);
+        Some(ui.cancel_send.clone())
     });
-    if !started {
+    let Some(cancel) = started else {
         notify("Termina primero la solicitud actual.");
         return;
-    }
+    };
     notify(if peer.is_some() {
-        "Enviando al equipo vinculado…"
+        "Esperando que el otro equipo acepte…"
     } else {
         "Buscando el equipo vinculado…"
     });
@@ -474,8 +547,20 @@ fn start_send(hwnd: HWND, payload: Payload) {
                     })
                 }),
         };
+        // Se informa cada punto porcentual, no cada bloque: la isla no se redibuja de más.
+        let last = std::cell::Cell::new(u64::MAX);
+        let progress = |sent: u64, total: u64| {
+            let percent = sent * 100 / total.max(1);
+            if last.replace(percent) != percent {
+                report(Event::Progress(sent, total));
+            }
+        };
+        let transfer = share::Transfer {
+            progress: &progress,
+            cancel: &cancel,
+        };
         report(Event::Sent(peer.and_then(|peer| {
-            share::send(&store, peer, payload).map_err(|error| error.to_string())
+            share::send_with(&store, peer, payload, &transfer).map_err(|error| error.to_string())
         })))
     });
 }
@@ -852,11 +937,15 @@ fn stable_image(path: &std::path::Path, name: &str) -> std::io::Result<PathBuf> 
     Ok(destination)
 }
 
-fn message_summary(message: &PendingMessage) -> &'static str {
+/// Qué llegó, en una frase que sigue al nombre de quien lo mandó, y qué pasa con un clic.
+fn message_summary(message: &PendingMessage) -> (&'static str, &'static str) {
     match message.content {
-        PendingContent::Text { .. } => "Te envió un texto",
-        PendingContent::Image { .. } => "Te envió una imagen",
-        PendingContent::Files { .. } => "Sus archivos ya están en Descargas",
+        PendingContent::Text { .. } => ("te envió un texto", "Clic para verlo y copiarlo"),
+        PendingContent::Image { .. } => ("te envió una imagen", "Clic para verla y copiarla"),
+        PendingContent::Files { .. } => (
+            "te envió archivos",
+            "Ya están en Descargas · clic para abrir",
+        ),
     }
 }
 
@@ -866,14 +955,11 @@ fn notify_received(message: &PendingMessage, unread: usize) {
     } else {
         String::new()
     };
+    let (what, action) = message_summary(message);
     crate::with_app(|app| {
         app.queue_share_notice(
-            format!("Mensaje de {}", message.sender),
-            format!(
-                "{}{} · Haz clic para abrir",
-                message_summary(message),
-                suffix
-            ),
+            format!("{} {what}", message.sender),
+            format!("{action}{suffix}"),
         );
         app.redraw();
     });
@@ -1004,10 +1090,25 @@ pub fn on_event(hwnd: HWND) {
                     UI.with_borrow_mut(|ui| update_discovered_peers(ui, peers));
                 }
             }
+            Event::Progress(sent, total) => {
+                UI.with_borrow_mut(|ui| {
+                    ui.progress = Some((sent, total));
+                    ui.status.clear();
+                });
+                crate::with_app(|app| app.redraw());
+            }
             Event::Sent(result) => {
-                UI.with_borrow_mut(|ui| ui.sending = false);
+                UI.with_borrow_mut(|ui| {
+                    ui.sending = false;
+                    ui.progress = None;
+                    ui.failed = match &result {
+                        Err(error) if error != share::CANCELLED => Some(error.clone()),
+                        _ => None,
+                    };
+                });
                 match result {
                     Ok(()) => notify("Envío completado"),
+                    Err(error) if error == share::CANCELLED => notify("Envío cancelado"),
                     Err(error) => notify(&format!("No se pudo enviar. {error}")),
                 }
             }
