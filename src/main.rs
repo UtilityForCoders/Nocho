@@ -3373,6 +3373,9 @@ fn show_island_menu(hwnd: HWND) {
     let mut pinned_expanded = false;
     let mut water = None;
     with_app(|app| {
+        // Con el menú abierto el puntero queda fuera de la isla: sin esto se escondía en la
+        // franja del borde mientras se elegía una opción, y parecía que se había cerrado.
+        app.tray_menu_open = true;
         if (app.visible || app.edge_strip()) && app.notice.is_none() {
             app_id = app.media.as_ref().map(|m| m.app_id.clone());
             is_centered = app.settings.offset_x == 0;
@@ -3391,6 +3394,16 @@ fn show_island_menu(hwnd: HWND) {
         pinned_expanded,
         water.as_deref(),
     );
+    with_app(|app| {
+        app.tray_menu_open = false;
+        // La espera para esconderse vuelve a empezar desde que se cerró el menú.
+        if app.lingering && !app.hovered {
+            unsafe {
+                SetTimer(Some(app.hwnd), COLLAPSE_TIMER, COLLAPSE_DELAY_MS, None);
+            }
+        }
+        app.redraw();
+    });
 }
 
 /// Menú contextual sobre la isla: opciones de salida de audio y centrar en la pantalla.
