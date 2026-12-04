@@ -286,9 +286,14 @@ impl Panel {
                     y: $y * s,
                     w: $w * s,
                     h: 20.0 * s,
-                    strong: $strong,
+                    style: if $strong {
+                        crate::text::LabelStyle::Strong
+                    } else {
+                        crate::text::LabelStyle::Body
+                    },
                     alpha: $alpha,
                     scroll: false,
+                    centered: false,
                 });
             };
         }

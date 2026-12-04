@@ -350,8 +350,13 @@ impl Picker {
                 w: width * scale,
                 h: 20.0 * scale,
                 alpha: 1.0,
-                strong,
+                style: if strong {
+                    crate::text::LabelStyle::Strong
+                } else {
+                    crate::text::LabelStyle::Body
+                },
                 scroll: false,
+                centered: false,
             });
         }
     }

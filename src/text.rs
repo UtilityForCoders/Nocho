@@ -23,9 +23,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_REGULAR,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -43,13 +43,13 @@ const SCROLL_SPEED: f32 = 30.0;
 const SCROLL_PAUSE: f32 = 1.5;
 
 /// Tamaño lógico de letra del título, del artista y de los tiempos del reproductor.
-const TITLE_SIZE: f32 = 13.5;
-const SUBTITLE_SIZE: f32 = 11.0;
-const TIME_SIZE: f32 = 10.5;
+const TITLE_SIZE: f32 = 15.5;
+const SUBTITLE_SIZE: f32 = 12.5;
+const TIME_SIZE: f32 = 11.0;
 
 /// Tamaño lógico de letra del verso que se canta (negrita) y de los demás.
-const LYRIC_BOLD_SIZE: f32 = 13.5;
-const LYRIC_SIZE: f32 = 11.5;
+const LYRIC_BOLD_SIZE: f32 = 15.0;
+const LYRIC_SIZE: f32 = 12.0;
 const LYRIC_LINE_SPACING: f32 = 1.25;
 /// Lugar de cada verso del carrusel según su distancia al que se canta (de -2 a 3): borde
 /// superior respecto del centro de la columna, opacidad y tamaño de letra, en píxeles lógicos.
@@ -58,14 +58,14 @@ const LYRIC_LINE_SPACING: f32 = 1.25;
 /// versos quedaban amontonados.
 const LYRIC_SLOTS: [(f32, f32, f32); 6] = [
     // Sale por arriba.
-    (-48.0, 0.0, 10.0),
-    (-30.0, 0.40, LYRIC_SIZE),
-    // El que se canta: un solo renglón, la isla es una franja baja.
-    (-10.0, 1.0, LYRIC_BOLD_SIZE),
-    (12.0, 0.35, LYRIC_SIZE),
+    (-54.0, 0.0, 10.5),
+    (-34.0, 0.40, LYRIC_SIZE),
+    // El que se canta: un solo renglón, entre el anterior y el siguiente.
+    (-11.0, 1.0, LYRIC_BOLD_SIZE),
+    (15.0, 0.35, LYRIC_SIZE),
     // Entra por abajo.
-    (31.0, 0.0, 10.5),
-    (48.0, 0.0, 10.0),
+    (35.0, 0.0, 11.0),
+    (54.0, 0.0, 10.5),
 ];
 /// Versos maquetados que se guardan: los seis del carrusel en sus dos formatos, más el aviso.
 const LYRIC_CACHE: usize = 14;
@@ -89,6 +89,71 @@ struct TextCanvas {
     size: (u32, u32),
 }
 
+/// Tamaño, peso y color de una etiqueta de la isla.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LabelStyle {
+    /// Texto normal.
+    #[default]
+    Body,
+    /// Texto de un botón o un nombre.
+    Strong,
+    /// Aclaración más chica y tenue.
+    Caption,
+    /// Encabezado de una sección.
+    Heading,
+    /// Cifra grande (la cuenta del temporizador).
+    Display,
+    /// Texto oscuro sobre un relleno del color de la isla (el botón principal).
+    OnAccent,
+}
+
+impl LabelStyle {
+    const ALL: [LabelStyle; 6] = [
+        LabelStyle::Body,
+        LabelStyle::Strong,
+        LabelStyle::Caption,
+        LabelStyle::Heading,
+        LabelStyle::Display,
+        LabelStyle::OnAccent,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    /// (peso, tamaño lógico)
+    fn font(self) -> (DWRITE_FONT_WEIGHT, f32) {
+        match self {
+            LabelStyle::Body => (DWRITE_FONT_WEIGHT_REGULAR, 12.0),
+            LabelStyle::Strong | LabelStyle::OnAccent => (DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0),
+            LabelStyle::Caption => (DWRITE_FONT_WEIGHT_REGULAR, 11.0),
+            LabelStyle::Heading => (DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5),
+            LabelStyle::Display => (DWRITE_FONT_WEIGHT_SEMI_BOLD, 28.0),
+        }
+    }
+
+    /// Color del texto (sin opacidad): la aclaración en gris claro, que sigue pasando el
+    /// contraste mínimo sobre la isla oscura.
+    pub fn color(self) -> (f32, f32, f32) {
+        match self {
+            LabelStyle::Body | LabelStyle::Strong => (0.9, 0.93, 0.98),
+            LabelStyle::Caption => (0.66, 0.67, 0.71),
+            LabelStyle::Heading | LabelStyle::Display => (1.0, 1.0, 1.0),
+            LabelStyle::OnAccent => (0.04, 0.07, 0.11),
+        }
+    }
+}
+
+fn label_formats(dwrite: &IDWriteFactory, scale: f32) -> Result<Vec<IDWriteTextFormat>> {
+    LabelStyle::ALL
+        .iter()
+        .map(|style| {
+            let (weight, size) = style.font();
+            make_format(dwrite, weight, size * scale)
+        })
+        .collect()
+}
+
 /// Formatos y layouts reutilizables; se invalidan los textos al cambiar el DPI.
 ///
 /// El texto se dibuja en una imagen propia (WIC, en memoria) y después se mezcla sobre el
@@ -106,13 +171,13 @@ pub struct TextRenderer {
     drawn: Option<(u64, (u32, u32, u32, u32))>,
     title: IDWriteTextFormat,
     subtitle: IDWriteTextFormat,
-    label: IDWriteTextFormat,
-    label_strong: IDWriteTextFormat,
+    /// Un formato por estilo de etiqueta, en el orden de `LabelStyle::ALL`.
+    label_formats: Vec<IDWriteTextFormat>,
     time: IDWriteTextFormat,
     lyric_current: IDWriteTextFormat,
     lyric_secondary: IDWriteTextFormat,
     label_lines: Vec<Option<Line>>,
-    label_styles: Vec<bool>,
+    label_styles: Vec<LabelStyle>,
     title_line: Option<Line>,
     subtitle_line: Option<Line>,
     // Una entrada por etiqueta: memoria acotada aunque cambien canción y tiempos.
@@ -142,8 +207,7 @@ impl TextRenderer {
             let lyric_current = make_carousel_format(&dwrite, scale, true)?;
             let lyric_secondary = make_carousel_format(&dwrite, scale, false)?;
 
-            let label = make_format(&dwrite, DWRITE_FONT_WEIGHT_REGULAR, 12.0 * scale)?;
-            let label_strong = make_format(&dwrite, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0 * scale)?;
+            let label_formats = label_formats(&dwrite, scale)?;
             Ok(Self {
                 dwrite,
                 d2d,
@@ -152,8 +216,7 @@ impl TextRenderer {
                 drawn: None,
                 title,
                 subtitle,
-                label,
-                label_strong,
+                label_formats,
                 time,
                 lyric_current,
                 lyric_secondary,
@@ -161,7 +224,7 @@ impl TextRenderer {
                 seek_line: None,
                 lyric_cache: Vec::with_capacity(LYRIC_CACHE),
                 label_lines: (0..capacity).map(|_| None).collect(),
-                label_styles: vec![false; capacity],
+                label_styles: vec![LabelStyle::Body; capacity],
                 title_line: None,
                 subtitle_line: None,
                 scale,
@@ -194,6 +257,9 @@ impl TextRenderer {
             self.time = time;
             self.lyric_current = lyric_current;
             self.lyric_secondary = lyric_secondary;
+            if let Ok(formats) = label_formats(&self.dwrite, scale) {
+                self.label_formats = formats;
+            }
             self.label_lines.iter_mut().for_each(|line| *line = None);
             self.title_line = None;
             self.subtitle_line = None;
@@ -312,15 +378,12 @@ impl TextRenderer {
             target.Clear(Some(&D2D1_COLOR_F::default()));
 
             for (index, label) in areas.labels.iter().take(self.label_lines.len()).enumerate() {
-                if self.label_styles[index] != label.strong {
+                if self.label_styles[index] != label.style {
                     self.label_lines[index] = None;
-                    self.label_styles[index] = label.strong;
+                    self.label_styles[index] = label.style;
                 }
-                let format = if label.strong {
-                    &self.label_strong
-                } else {
-                    &self.label
-                };
+                let format = &self.label_formats[label.style.index()];
+                let (r, g, b) = label.style.color();
                 let clip = D2D_RECT_F {
                     left: label.x,
                     top: label.y,
@@ -348,7 +411,7 @@ impl TextRenderer {
                             &area,
                             label.y,
                             label.h,
-                            (0.9, 0.93, 0.98),
+                            (r, g, b),
                             s,
                             t,
                         ));
@@ -365,7 +428,8 @@ impl TextRenderer {
                         label.y,
                         label.w,
                         label.h,
-                        (0.9, 0.93, 0.98, label.alpha),
+                        label.centered,
+                        (r, g, b, label.alpha),
                     );
                 }
                 target.PopAxisAlignedClip();
@@ -377,8 +441,8 @@ impl TextRenderer {
                     brush,
                     line,
                     &areas.text,
-                    areas.text.cy - 17.0 * s,
-                    20.0 * s,
+                    areas.text.cy - 20.0 * s,
+                    22.0 * s,
                     (1.0, 1.0, 1.0),
                     s,
                     t,
@@ -390,8 +454,8 @@ impl TextRenderer {
                     brush,
                     line,
                     &areas.text,
-                    areas.text.cy + 1.0 * s,
-                    18.0 * s,
+                    areas.text.cy + 2.0 * s,
+                    19.0 * s,
                     (0.65, 0.65, 0.68),
                     s,
                     t,
@@ -411,6 +475,7 @@ impl TextRenderer {
                     time.y,
                     42.0 * s,
                     16.0 * s,
+                    false,
                     (0.92, 0.92, 0.92, time.alpha),
                 );
                 draw_simple_text(
@@ -424,6 +489,7 @@ impl TextRenderer {
                     time.y,
                     44.0 * s,
                     16.0 * s,
+                    false,
                     (0.65, 0.65, 0.68, time.alpha),
                 );
             }
@@ -710,7 +776,7 @@ fn signature(areas: &LayoutAreas, title: &str, subtitle: &str) -> u64 {
     }
     for label in &areas.labels {
         label.text.hash(&mut h);
-        label.strong.hash(&mut h);
+        label.style.hash(&mut h);
         label.scroll.hash(&mut h);
         for value in [label.x, label.y, label.w, label.h, label.alpha] {
             h.write_u32(value.to_bits());
@@ -779,6 +845,7 @@ fn draw_simple_text(
     y: f32,
     w: f32,
     h: f32,
+    centered: bool,
     (r, g, b, a): (f32, f32, f32, f32),
 ) {
     if text.is_empty() || a <= 0.0 {
@@ -791,6 +858,16 @@ fn draw_simple_text(
             }
             if line.layout.GetMaxHeight() != h {
                 let _ = line.layout.SetMaxHeight(h);
+            }
+            // Solo se toca la alineación de las etiquetas centradas (o que lo estuvieron): los
+            // tiempos traen la suya desde el formato.
+            if centered != (line.layout.GetTextAlignment() == DWRITE_TEXT_ALIGNMENT_CENTER) {
+                let alignment = if centered {
+                    DWRITE_TEXT_ALIGNMENT_CENTER
+                } else {
+                    DWRITE_TEXT_ALIGNMENT_LEADING
+                };
+                let _ = line.layout.SetTextAlignment(alignment);
             }
             brush.SetColor(&D2D1_COLOR_F { r, g, b, a });
             target.DrawTextLayout(
@@ -1163,7 +1240,7 @@ mod tests {
         assert_eq!(lyric_slot(0.0), Some(LYRIC_SLOTS[2]));
         assert_eq!(lyric_slot(1.0), Some(LYRIC_SLOTS[3]));
         let (top, alpha, size) = lyric_slot(0.5).unwrap();
-        assert!((top - 1.0).abs() < 1e-4);
+        assert!((top - 2.0).abs() < 1e-4);
         assert!((alpha - 0.675).abs() < 1e-4);
         assert!((size - (LYRIC_BOLD_SIZE + LYRIC_SIZE) / 2.0).abs() < 1e-4);
         // Fuera de la columna no se dibuja.
