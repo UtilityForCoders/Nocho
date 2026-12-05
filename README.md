@@ -53,7 +53,7 @@ Requiere Windows 10 (versión 1809 o posterior) u 11, de 64 bits.
 Nocho busca la letra sincronizada de la canción y la muestra de dos formas, que puedes activar por separado en **Configuración → Música y letra**:
 
 - **Con la isla abierta**: la letra corre como un carrusel al costado de los controles, resaltando lo que se va cantando.
-- **Con la línea de reposo**: el verso que se canta aparece flotando bajo la línea, en una píldora negra que no tapa nada (los clics la atraviesan).
+- **Con la isla escondida**: el verso que se canta aparece en una píldora negra unida al borde. En la tarjeta cuelga de la línea; en el notch y la burbuja va dentro de su píldora, entre la carátula y las barras. Lo cantado toma el color de la carátula, un verso largo avanza con la voz y en las partes sin voz se ve cuánto falta para el próximo verso. Si acercas el puntero se aclara para dejar ver lo de abajo, y los clics la atraviesan.
 
 Funciona con las apps que informan el avance de la canción, como Spotify. La letra viene de [LRCLIB](https://lrclib.net).
 
