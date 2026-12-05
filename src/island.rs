@@ -872,6 +872,12 @@ pub enum NoticeIcon {
     Installing,
     Done,
     Failed,
+    /// Chincheta: fijar la isla abierta.
+    Pin,
+    /// Flechas hacia una línea central: centrar en la pantalla.
+    Center,
+    /// Pantalla con su pie: una salida de audio por HDMI o DisplayPort.
+    Monitor,
 }
 
 pub fn device_icon(kind: crate::battery::DeviceKind) -> NoticeIcon {
@@ -1881,6 +1887,48 @@ pub(crate) fn draw_notice_icon(
             pb.line_to(cx + 2.5 * s, cy + 3.5 * s);
             pb.line_to(cx + 4.0 * s, cy + 1.0 * s);
             pb.line_to(cx + 9.0 * s, cy + 1.0 * s);
+            stroke(pixmap, paint, pb, line);
+        }
+        NoticeIcon::Pin => {
+            // Cabeza de la chincheta y su punta, inclinadas.
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - 1.0 * s, cy - 9.0 * s);
+            pb.line_to(cx + 9.0 * s, cy + 1.0 * s);
+            pb.move_to(cx + 1.5 * s, cy - 6.5 * s);
+            pb.line_to(cx - 4.5 * s, cy - 1.5 * s);
+            pb.line_to(cx + 1.5 * s, cy + 4.5 * s);
+            pb.line_to(cx + 6.5 * s, cy - 1.5 * s);
+            pb.move_to(cx - 1.5 * s, cy + 1.5 * s);
+            pb.line_to(cx - 8.5 * s, cy + 8.5 * s);
+            stroke(pixmap, paint, pb, line);
+        }
+        NoticeIcon::Center => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx, cy - 9.0 * s);
+            pb.line_to(cx, cy + 9.0 * s);
+            pb.move_to(cx - 10.0 * s, cy);
+            pb.line_to(cx - 3.5 * s, cy);
+            pb.move_to(cx - 6.5 * s, cy - 3.0 * s);
+            pb.line_to(cx - 3.5 * s, cy);
+            pb.line_to(cx - 6.5 * s, cy + 3.0 * s);
+            pb.move_to(cx + 10.0 * s, cy);
+            pb.line_to(cx + 3.5 * s, cy);
+            pb.move_to(cx + 6.5 * s, cy - 3.0 * s);
+            pb.line_to(cx + 3.5 * s, cy);
+            pb.line_to(cx + 6.5 * s, cy + 3.0 * s);
+            stroke(pixmap, paint, pb, line);
+        }
+        NoticeIcon::Monitor => {
+            if let Some(screen) =
+                rounded_rect_path(cx - 10.0 * s, cy - 8.0 * s, 20.0 * s, 13.0 * s, 2.0 * s)
+            {
+                stroke_path(pixmap, paint, &screen, line);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx, cy + 5.0 * s);
+            pb.line_to(cx, cy + 8.5 * s);
+            pb.move_to(cx - 5.0 * s, cy + 9.0 * s);
+            pb.line_to(cx + 5.0 * s, cy + 9.0 * s);
             stroke(pixmap, paint, pb, line);
         }
         NoticeIcon::Laptop => {

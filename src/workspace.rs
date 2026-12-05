@@ -261,6 +261,14 @@ fn output_rect(layout: &Layout) -> [f32; 4] {
     [right - w, TAB_Y + 2.0, w, TAB_H - 4.0]
 }
 
+/// Esquina inferior izquierda del botón de la salida de audio, en píxeles físicos de la ventana:
+/// su menú se abre justo debajo.
+pub fn output_anchor(bounds: (f32, f32, f32, f32, f32), scale: f32, layout: &Layout) -> (f32, f32) {
+    let (left, top, _, _, _) = bounds;
+    let [x, y, _, h] = output_rect(layout);
+    (left + x * scale, top + (y + h + 6.0) * scale)
+}
+
 /// Interruptor de recepción, en la cabecera de Compartir.
 fn receiving_rect(layout: &Layout) -> [f32; 4] {
     let w = 96.0;

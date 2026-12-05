@@ -3474,6 +3474,7 @@ enum Deferred {
 fn show_island_menu(hwnd: HWND, outputs_only: bool) {
     let mut app_id = None;
     let mut default_name = None;
+    let mut anchor = None;
     let mut is_centered = true;
     let mut pinned_expanded = false;
     let mut water = None;
@@ -3484,6 +3485,22 @@ fn show_island_menu(hwnd: HWND, outputs_only: bool) {
         if (app.visible || app.edge_strip()) && app.notice.is_none() {
             app_id = app.media.as_ref().map(|m| m.app_id.clone());
             default_name = app.audio_device.clone();
+            if outputs_only {
+                // Debajo del botón, alineado con su borde izquierdo.
+                let bounds = island::backdrop_geometry(
+                    app.surface.width as f32,
+                    app.max_surface_height as f32,
+                    app.scale,
+                    app.spring.value,
+                    app.presence.value,
+                    app.shape(),
+                );
+                let (x, y) = workspace::output_anchor(bounds, app.scale, &app.layout());
+                anchor = Some(POINT {
+                    x: app.pos.x + x.round() as i32,
+                    y: app.pos.y + y.round() as i32,
+                });
+            }
             is_centered = app.settings.offset_x == 0;
             pinned_expanded = app.settings.pinned_expanded;
         }
@@ -3501,6 +3518,7 @@ fn show_island_menu(hwnd: HWND, outputs_only: bool) {
         pinned_expanded,
         water.as_deref(),
         outputs_only,
+        anchor,
     );
     with_app(|app| {
         app.tray_menu_open = false;
@@ -3516,6 +3534,7 @@ fn show_island_menu(hwnd: HWND, outputs_only: bool) {
 
 /// Menú contextual sobre la isla: opciones de salida de audio y centrar en la pantalla.
 /// Va fuera de `with_app`: el menú corre su propio bucle de mensajes.
+#[allow(clippy::too_many_arguments)]
 fn open_island_menu(
     hwnd: HWND,
     app_id: Option<&str>,
@@ -3524,7 +3543,10 @@ fn open_island_menu(
     pinned_expanded: bool,
     water: Option<&str>,
     outputs_only: bool,
+    anchor: Option<POINT>,
 ) {
+    // Las salidas se consultan solo para su menú: el clic derecho ya no las muestra.
+    let app_id = app_id.filter(|_| outputs_only);
     let (label, pids, outputs, unavailable) = if let Some(app_id) = app_id {
         let label = audio::app_label(app_id);
         let pids = audio::app_pids(app_id);
@@ -3562,6 +3584,7 @@ fn open_island_menu(
         pinned_expanded,
         water,
         outputs_only,
+        anchor,
     }) else {
         return;
     };
