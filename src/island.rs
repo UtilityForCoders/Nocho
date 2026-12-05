@@ -966,7 +966,14 @@ fn geometry(max_w: f32, max_h: f32, scale: f32, p: f32, presence: f32, shape: Sh
 
     // Lo que queda por encima de y = 0 no se dibuja: así entra y sale por el borde superior.
     // Al posarse (presence = 1.0), y0 queda exactamente en `gap` (separada del techo, flotando).
-    let y0 = gap - (1.0 - presence.clamp(-0.1, 1.1)) * (h + gap);
+    // El notch va pegado al borde: el rebote al aparecer no lo despega (quedaba un hueco arriba
+    // hasta que el resorte se asentaba).
+    let max_presence = if style() == IslandStyle::Notch {
+        1.0
+    } else {
+        1.1
+    };
+    let y0 = gap - (1.0 - presence.clamp(-0.1, max_presence)) * (h + gap);
     let h = h.clamp(1.0, (max_h - y0).max(1.0));
 
     Geometry {
