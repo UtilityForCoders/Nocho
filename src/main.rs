@@ -2482,7 +2482,7 @@ impl App {
             Some(Hit::Cover) => media::next_session(),
             Some(Hit::Battery) | None => {}
             Some(Hit::Update) => return Deferred::Update(self.update.clone()),
-            Some(Hit::Output) => return Deferred::IslandMenu,
+            Some(Hit::Output) => return Deferred::OutputMenu,
             Some(Hit::Quick(workspace::Quick::Timer)) => self.select_page(workspace::Page::Timer),
             Some(Hit::Quick(workspace::Quick::Share)) => self.select_page(workspace::Page::Share),
             Some(Hit::Quick(workspace::Quick::Water)) => {
@@ -3465,12 +3465,15 @@ enum Deferred {
     None,
     Share(workspace::ShareAction),
     Update(Option<update::Update>),
-    IslandMenu,
+    /// El botón de la salida de audio: solo las salidas.
+    OutputMenu,
 }
 
-/// Clic derecho sobre la isla, o el botón de la salida de audio: el menú de la isla.
-fn show_island_menu(hwnd: HWND) {
+/// Clic derecho sobre la isla: el menú de la isla. El botón de la salida de audio
+/// (`outputs_only`) abre solo las salidas.
+fn show_island_menu(hwnd: HWND, outputs_only: bool) {
     let mut app_id = None;
+    let mut default_name = None;
     let mut is_centered = true;
     let mut pinned_expanded = false;
     let mut water = None;
@@ -3480,6 +3483,7 @@ fn show_island_menu(hwnd: HWND) {
         app.tray_menu_open = true;
         if (app.visible || app.edge_strip()) && app.notice.is_none() {
             app_id = app.media.as_ref().map(|m| m.app_id.clone());
+            default_name = app.audio_device.clone();
             is_centered = app.settings.offset_x == 0;
             pinned_expanded = app.settings.pinned_expanded;
         }
@@ -3492,9 +3496,11 @@ fn show_island_menu(hwnd: HWND) {
     open_island_menu(
         hwnd,
         app_id.as_deref(),
+        default_name.as_deref(),
         is_centered,
         pinned_expanded,
         water.as_deref(),
+        outputs_only,
     );
     with_app(|app| {
         app.tray_menu_open = false;
@@ -3513,9 +3519,11 @@ fn show_island_menu(hwnd: HWND) {
 fn open_island_menu(
     hwnd: HWND,
     app_id: Option<&str>,
+    default_name: Option<&str>,
     is_centered: bool,
     pinned_expanded: bool,
     water: Option<&str>,
+    outputs_only: bool,
 ) {
     let (label, pids, outputs, unavailable) = if let Some(app_id) = app_id {
         let label = audio::app_label(app_id);
@@ -3544,15 +3552,17 @@ fn open_island_menu(
     } else {
         None
     };
-    let Some(choice) = tray::show_island_menu(
-        label.as_deref(),
-        &outputs,
-        current.as_deref(),
+    let Some(choice) = tray::show_island_menu(tray::IslandMenu {
+        app: label.as_deref(),
+        outputs: &outputs,
+        current: current.as_deref(),
         unavailable,
+        default_name,
         is_centered,
         pinned_expanded,
         water,
-    ) else {
+        outputs_only,
+    }) else {
         return;
     };
     match choice {
@@ -3817,14 +3827,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             match deferred {
                 Deferred::Share(action) => share_ui::perform(hwnd, action),
                 Deferred::Update(pending) => apply_update(pending.as_ref()),
-                Deferred::IslandMenu => show_island_menu(hwnd),
+                Deferred::OutputMenu => show_island_menu(hwnd, true),
                 Deferred::None => {}
             }
             LRESULT(0)
         }
         // Clic derecho sobre la isla: opciones de salida de audio y centrar en pantalla.
         WM_RBUTTONUP => {
-            show_island_menu(hwnd);
+            show_island_menu(hwnd, false);
             LRESULT(0)
         }
         WM_ANIM_TICK => {

@@ -821,16 +821,48 @@ pub fn battery_group_items(
         .collect()
 }
 
-/// Menú contextual sobre la isla: opciones de salida de audio y centrar en la pantalla.
-pub fn show_island_menu(
-    app: Option<&str>,
-    outputs: &[Output],
-    current: Option<&str>,
-    unavailable: Option<&str>,
-    is_centered: bool,
-    pinned_expanded: bool,
-    water: Option<&str>,
-) -> Option<IslandMenuChoice> {
+/// Qué muestra el menú de la isla.
+pub struct IslandMenu<'a> {
+    /// Nombre de la app que suena (sin música no hay salida que elegir).
+    pub app: Option<&'a str>,
+    pub outputs: &'a [Output],
+    /// Salida elegida para la app; `None` = la predeterminada del sistema.
+    pub current: Option<&'a str>,
+    /// Por qué no se puede elegir la salida, si no se puede.
+    pub unavailable: Option<&'a str>,
+    /// Nombre de la salida predeterminada del sistema, para mostrar a cuál va.
+    pub default_name: Option<&'a str>,
+    pub is_centered: bool,
+    pub pinned_expanded: bool,
+    pub water: Option<&'a str>,
+    /// El botón de la salida de audio: solo las salidas, sin el resto del menú.
+    pub outputs_only: bool,
+}
+
+/// Menú contextual sobre la isla: opciones de salida de audio y centrar en la pantalla. El
+/// botón de la salida de audio abre solo las salidas.
+pub fn show_island_menu(menu: IslandMenu) -> Option<IslandMenuChoice> {
+    let IslandMenu {
+        app,
+        outputs,
+        current,
+        unavailable,
+        default_name,
+        is_centered,
+        pinned_expanded,
+        water,
+        outputs_only,
+    } = menu;
+    if outputs_only {
+        let items = output_items(app?, outputs, current, unavailable, default_name);
+        return match menu::show(items)? {
+            CMD_OUTPUT_DEFAULT => Some(IslandMenuChoice::Output(None)),
+            id if (CMD_OUTPUT..CMD_OUTPUT + outputs.len()).contains(&id) => {
+                Some(IslandMenuChoice::Output(Some(id - CMD_OUTPUT)))
+            }
+            _ => None,
+        };
+    }
     let mut items = vec![
         Item::Action {
             id: CMD_SHARE,
@@ -855,24 +887,13 @@ pub fn show_island_menu(
     });
     items.push(Item::Separator);
     if let Some(app) = app {
-        items.push(Item::Label(format!("Salida de audio de {app}")));
-        items.push(Item::Separator);
-        if let Some(reason) = unavailable {
-            items.push(Item::Label(reason.to_string()));
-        } else {
-            items.push(Item::Action {
-                id: CMD_OUTPUT_DEFAULT,
-                label: "Predeterminada del sistema".to_string(),
-                checked: current.is_none(),
-            });
-            for (i, o) in outputs.iter().enumerate() {
-                items.push(Item::Action {
-                    id: CMD_OUTPUT + i,
-                    label: o.name.clone(),
-                    checked: current == Some(o.id.as_str()),
-                });
-            }
-        }
+        items.extend(output_items(
+            app,
+            outputs,
+            current,
+            unavailable,
+            default_name,
+        ));
         items.push(Item::Separator);
     }
     items.push(Item::Action {
@@ -891,6 +912,42 @@ pub fn show_island_menu(
         }
         _ => None,
     }
+}
+
+/// Salidas de audio de la app que suena, con la elegida marcada. La predeterminada dice a qué
+/// salida va ahora, para no tener que adivinarlo.
+fn output_items(
+    app: &str,
+    outputs: &[Output],
+    current: Option<&str>,
+    unavailable: Option<&str>,
+    default_name: Option<&str>,
+) -> Vec<Item> {
+    let mut items = vec![
+        Item::Label(format!("Salida de audio de {app}")),
+        Item::Separator,
+    ];
+    if let Some(reason) = unavailable {
+        items.push(Item::Label(reason.to_string()));
+        return items;
+    }
+    let default = match default_name {
+        Some(name) => format!("Predeterminada del sistema · {name}"),
+        None => "Predeterminada del sistema".to_string(),
+    };
+    items.push(Item::Action {
+        id: CMD_OUTPUT_DEFAULT,
+        label: default,
+        checked: current.is_none(),
+    });
+    for (i, o) in outputs.iter().enumerate() {
+        items.push(Item::Action {
+            id: CMD_OUTPUT + i,
+            label: o.name.clone(),
+            checked: current == Some(o.id.as_str()),
+        });
+    }
+    items
 }
 
 /// Carga el recurso 1 de app.rc (assets/nocho.ico) al tamaño de la bandeja.
