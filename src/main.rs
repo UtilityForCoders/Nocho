@@ -2809,7 +2809,7 @@ impl App {
                 );
                 // El volumen se ve sobre el separador de la cabecera, en cualquier página.
                 if let Some((level, fade)) =
-                    volume.filter(|_| bounds.2 >= (island::EXPANDED_COMPACT.0 - 0.5) * self.scale)
+                    volume.filter(|_| bounds.2 >= (island::width() - 0.5) * self.scale)
                 {
                     workspace::draw_volume(
                         &mut self.surface.pixmap,

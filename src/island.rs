@@ -88,8 +88,6 @@ const LYRICS_EXTRA: f32 = 86.0;
 
 /// Expandida con letra sincronizada: el mismo ancho, más alta para los versos.
 pub const EXPANDED_LYRICS: (f32, f32, f32) = (ISLAND_W, EXPANDED_COMPACT.1 + LYRICS_EXTRA, 26.0);
-/// Sin nada sonando: la cabecera, un aviso de qué hacer y atajos al resto de Nocho.
-pub const EMPTY_MUSIC_HEIGHT: f32 = crate::workspace::EMPTY_HEIGHT;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Shape {
@@ -152,11 +150,111 @@ const STEP_GAP: f32 = 58.0;
 /// Distancia lógica del centro de la isla a aleatorio y repetir.
 const MODE_GAP: f32 = 110.0;
 
+/// Ancho lógico de la burbuja abierta: más angosta que la tarjeta, como la píldora que creció.
+pub const BUBBLE_W: f32 = 380.0;
+
+/// Ancho lógico de la isla abierta en el diseño actual.
+pub fn width() -> f32 {
+    if style() == IslandStyle::Bubble {
+        BUBBLE_W
+    } else {
+        ISLAND_W
+    }
+}
+
+/// Dónde va cada cosa del reproductor (píxeles lógicos desde la esquina de la isla). La tarjeta
+/// y el notch llevan la cabecera con pestañas arriba; la burbuja no tiene cabecera: carátula
+/// arriba, controles grandes y las páginas abajo (las dibuja `workspace`).
+#[derive(Clone, Copy)]
+struct Player {
+    w: f32,
+    /// Carátula: (x, y, lado, radio).
+    cover: (f32, f32, f32, f32),
+    /// Título y artista: borde izquierdo, centro vertical y borde derecho.
+    text: (f32, f32, f32),
+    bars_x: f32,
+    /// Barra de progreso: (x, centro vertical, ancho) y grosor (normal, con el mouse encima).
+    progress: (f32, f32, f32),
+    thick: (f32, f32),
+    /// Tiempos: borde izquierdo del actual, del que queda, y borde superior de los dos.
+    time: (f32, f32, f32),
+    buttons_cy: f32,
+    /// Distancia del centro a anterior y siguiente, y a aleatorio y repetir.
+    gaps: (f32, f32),
+    play_r: f32,
+    /// Hay botón de letra a la derecha de los controles.
+    lyrics_button: bool,
+    /// Alto sin letra.
+    compact_h: f32,
+    /// Letra: dónde empieza, cuánto alto suma y la mitad del alto que se ve.
+    lyrics: (f32, f32, f32),
+    /// Una línea fina separa la letra de los controles.
+    divider: bool,
+}
+
+const CARD_PLAYER: Player = Player {
+    w: ISLAND_W,
+    cover: (COVER_PAD_X, COVER_PAD_TOP, COVER_SIZE, COVER_RADIUS),
+    text: (TEXT_X, TEXT_CY, BARS_X - 12.0),
+    bars_x: BARS_X,
+    progress: (
+        EDGE + TIME_W + 4.0,
+        PROGRESS_Y,
+        ISLAND_W - 2.0 * (EDGE + TIME_W + 4.0),
+    ),
+    thick: PROGRESS_THICK,
+    time: (EDGE, ISLAND_W - EDGE - TIME_W, PROGRESS_Y - 8.0),
+    buttons_cy: BUTTONS_Y,
+    gaps: (STEP_GAP, MODE_GAP),
+    play_r: PLAY_RADIUS,
+    lyrics_button: true,
+    compact_h: EXPANDED_COMPACT.1,
+    lyrics: (EXPANDED_COMPACT.1, LYRICS_EXTRA, 38.0),
+    divider: true,
+};
+
+/// Margen lateral de la burbuja.
+const BUBBLE_PAD: f32 = 22.0;
+const BUBBLE_BUTTONS_Y: f32 = 150.0;
+const BUBBLE_PLAY_R: f32 = 28.0;
+
+const BUBBLE_PLAYER: Player = Player {
+    w: BUBBLE_W,
+    cover: (BUBBLE_PAD, 20.0, 60.0, 16.0),
+    text: (
+        BUBBLE_PAD + 60.0 + 14.0,
+        50.0,
+        BUBBLE_W - BUBBLE_PAD - 20.0 - 12.0,
+    ),
+    bars_x: BUBBLE_W - BUBBLE_PAD - 20.0,
+    progress: (BUBBLE_PAD, 96.0, BUBBLE_W - 2.0 * BUBBLE_PAD),
+    thick: (6.0, 8.0),
+    time: (BUBBLE_PAD, BUBBLE_W - BUBBLE_PAD - 44.0, 104.0),
+    buttons_cy: BUBBLE_BUTTONS_Y,
+    gaps: (70.0, 140.0),
+    play_r: BUBBLE_PLAY_R,
+    lyrics_button: false,
+    // Debajo de los controles, las páginas (`workspace::PAGER_SPACE`).
+    compact_h: BUBBLE_BUTTONS_Y + BUBBLE_PLAY_R + 8.0 + crate::workspace::PAGER_H + 14.0,
+    lyrics: (BUBBLE_BUTTONS_Y + BUBBLE_PLAY_R + 4.0, 32.0, 12.0),
+    divider: false,
+};
+
+fn player() -> Player {
+    if style() == IslandStyle::Bubble {
+        BUBBLE_PLAYER
+    } else {
+        CARD_PLAYER
+    }
+}
+
 /// Tamaño lógico de la ventana: cabe el cuadro expandido más la separación superior y el rebote.
 pub fn window_size() -> (f32, f32) {
-    let tallest = crate::workspace::SHARE_HEIGHT
-        .max(crate::workspace::TIMER_HEIGHT)
-        .max(EXPANDED_LYRICS.1);
+    let pager = crate::workspace::PAGER_SPACE;
+    let tallest = (crate::workspace::SHARE_HEIGHT + pager)
+        .max(crate::workspace::TIMER_HEIGHT + pager)
+        .max(EXPANDED_LYRICS.1)
+        .max(BUBBLE_PLAYER.compact_h + BUBBLE_PLAYER.lyrics.1);
     (
         ISLAND_W * OVERSHOOT + 16.0,
         TOP_GAP + tallest * OVERSHOOT + 16.0,
@@ -477,6 +575,17 @@ fn indicator_center(
 ) -> (f32, f32) {
     let p = p.clamp(0.0, 1.0);
     let s = g.scale;
+    if style() == IslandStyle::Bubble {
+        // Sin cabecera: en la fila de las páginas, contra el borde derecho.
+        let right = g.x1() - 26.0 * s;
+        let x = if battery && update {
+            right - INDICATOR_GAP * s
+        } else {
+            right
+        };
+        let pager_cy = crate::workspace::PAGER_H / 2.0 + 14.0;
+        return (x, (g.y0 + g.h - pager_cy * s).max(g.y0 + g.h / 2.0));
+    }
     let open_y = crate::workspace::header_center_y();
     // Mientras la isla es angosta queda pegado al borde derecho; al ensancharse llega a su lugar.
     let right = (g.x0 + (ISLAND_W - EDGE - 12.0) * s).min(g.x1() - 14.0 * s);
@@ -826,19 +935,17 @@ impl Geometry {
     /// Carátula de la isla expandida: (x, y, lado).
     fn cover_rect(&self) -> (f32, f32, f32) {
         let s = self.scale;
-        (
-            self.x0 + COVER_PAD_X * s,
-            self.y0 + COVER_PAD_TOP * s,
-            COVER_SIZE * s,
-        )
+        let (x, y, side, _) = player().cover;
+        (self.x0 + x * s, self.y0 + y * s, side * s)
     }
 
     /// Barra de progreso: (x, centro vertical, ancho).
     fn progress_bar(&self) -> (f32, f32, f32) {
         let s = self.scale;
-        let bar_x = self.x0 + (EDGE + TIME_W + 4.0) * s;
-        let bar_w = (ISLAND_W - 2.0 * (EDGE + TIME_W + 4.0)) * s;
-        let bar_cy = self.y0 + PROGRESS_Y * s;
+        let (x, cy, w) = player().progress;
+        let bar_x = self.x0 + x * s;
+        let bar_w = w * s;
+        let bar_cy = self.y0 + cy * s;
         (bar_x, bar_cy, bar_w.max(10.0 * s))
     }
 }
@@ -891,16 +998,17 @@ fn expanded_size(shape: Shape) -> (f32, f32) {
     let n = shape.notice.clamp(-0.1, 1.1);
     let toward_notice = |page: f32, notice: f32| page + (notice - page) * n;
     let height = if shape.share {
-        crate::workspace::SHARE_HEIGHT
+        crate::workspace::page_height(crate::workspace::Page::Share)
     } else if shape.timer {
-        crate::workspace::TIMER_HEIGHT
+        crate::workspace::page_height(crate::workspace::Page::Timer)
     } else if shape.empty_music {
-        EMPTY_MUSIC_HEIGHT
+        crate::workspace::page_height(crate::workspace::Page::Music)
     } else {
-        EXPANDED_COMPACT.1 + LYRICS_EXTRA * shape.lyrics.clamp(-0.1, 1.15)
+        let player = player();
+        player.compact_h + player.lyrics.1 * shape.lyrics.clamp(-0.1, 1.15)
     };
     (
-        toward_notice(ISLAND_W, NOTICE.0),
+        toward_notice(width(), NOTICE.0),
         toward_notice(height, NOTICE.1),
     )
 }
@@ -931,7 +1039,7 @@ pub fn bounds(
     if g.alpha > 0.0 {
         let (w, mut h) = expanded_size(shape);
         if shape.notice < 1.0 && !shape.empty_music && !shape.share && !shape.timer {
-            h = h.max(EXPANDED_COMPACT.1);
+            h = h.max(player().compact_h);
         }
         let (w, h) = (w * OVERSHOOT * scale, h * OVERSHOOT * scale);
         x0 = x0.min((max_w - w) / 2.0);
@@ -963,8 +1071,9 @@ pub fn bottom(max_w: f32, max_h: f32, scale: f32, p: f32, presence: f32, shape: 
 /// Columna del título a la derecha de la carátula: (x, ancho). Termina antes de las barras
 /// de audio.
 fn text_column(g: &Geometry, s: f32) -> (f32, f32) {
-    let x = g.x0 + TEXT_X * s;
-    let w = (BARS_X - 12.0 - TEXT_X) * s;
+    let (left, _, right) = player().text;
+    let x = g.x0 + left * s;
+    let w = (right - left) * s;
     (x, w.max(0.0))
 }
 
@@ -977,24 +1086,26 @@ fn button_centers(
     lyrics_available: bool,
     modes: (bool, bool),
 ) -> impl Iterator<Item = (Button, f32, f32)> {
-    let cy = g.y0 + BUTTONS_Y * s;
-    let center = g.x0 + ISLAND_W / 2.0 * s;
+    let player = player();
+    let cy = g.y0 + player.buttons_cy * s;
+    let center = g.x0 + player.w / 2.0 * s;
     let x = |offset: f32| center + offset * s;
+    let (step, mode) = player.gaps;
     [
-        (Button::Shuffle, x(-MODE_GAP), cy),
-        (Button::Prev, x(-STEP_GAP), cy),
+        (Button::Shuffle, x(-mode), cy),
+        (Button::Prev, x(-step), cy),
         (Button::PlayPause, x(0.0), cy),
-        (Button::Next, x(STEP_GAP), cy),
-        (Button::Repeat, x(MODE_GAP), cy),
+        (Button::Next, x(step), cy),
+        (Button::Repeat, x(mode), cy),
         (
             Button::Lyrics,
-            g.x0 + (ISLAND_W - EDGE - BUTTON_RADIUS) * s,
+            g.x0 + (player.w - EDGE - BUTTON_RADIUS) * s,
             cy,
         ),
     ]
     .into_iter()
     .filter(move |(button, _, _)| match button {
-        Button::Lyrics => lyrics_available,
+        Button::Lyrics => lyrics_available && player.lyrics_button,
         Button::Shuffle => modes.0,
         Button::Repeat => modes.1,
         _ => true,
@@ -1059,7 +1170,7 @@ pub fn hit_test(
     button_centers(&g, scale, lyrics_available, modes)
         .find(|&(button, bx, by)| {
             let r = match button {
-                Button::PlayPause => PLAY_RADIUS,
+                Button::PlayPause => player().play_r,
                 Button::Shuffle | Button::Repeat => MODE_RADIUS,
                 _ => BUTTON_RADIUS,
             } * scale;
@@ -1217,22 +1328,16 @@ pub fn draw(
         });
     }
     // Panel izquierdo: carátula de la canción
+    let player = player();
+    let cover_radius = player.cover.3 * s;
     let (cover_x, cover_y, size) = g.cover_rect();
-    draw_cover(
-        pixmap,
-        cover,
-        cover_x,
-        cover_y,
-        size,
-        COVER_RADIUS * s,
-        g.alpha,
-    );
+    draw_cover(pixmap, cover, cover_x, cover_y, size, cover_radius, g.alpha);
 
     if let Some(c) = &controls {
         draw_bars(
             pixmap,
-            g.x0 + BARS_X * s,
-            g.y0 + TEXT_CY * s,
+            g.x0 + player.bars_x * s,
+            g.y0 + player.text.1 * s,
             s,
             c,
             t,
@@ -1241,15 +1346,7 @@ pub fn draw(
         let (index, count) = c.sessions;
         if c.cover_hovered && count > 1 {
             paint.set_color_rgba8(255, 255, 255, (g.alpha * 40.0) as u8);
-            fill_rounded_rect(
-                pixmap,
-                &paint,
-                cover_x,
-                cover_y,
-                size,
-                size,
-                COVER_RADIUS * s,
-            );
+            fill_rounded_rect(pixmap, &paint, cover_x, cover_y, size, size, cover_radius);
         }
         if let Some(icon) = app_icon {
             draw_app_badge(pixmap, icon, cover_x + size, cover_y + size, s, g.alpha);
@@ -1300,15 +1397,15 @@ pub fn draw(
     let title_area = TextArea {
         x: text_x,
         w: text_w,
-        cy: g.y0 + TEXT_CY * s,
+        cy: g.y0 + player.text.1 * s,
         alpha: g.alpha,
     };
 
     // Áreas de texto: tiempos
     let time_area = time_info.map(|ti| TimeArea {
-        cur_x: g.x0 + EDGE * s,
-        rem_x: g.x0 + (ISLAND_W - EDGE - TIME_W) * s,
-        y: g.y0 + (PROGRESS_Y - 8.0) * s,
+        cur_x: g.x0 + player.time.0 * s,
+        rem_x: g.x0 + player.time.1 * s,
+        y: g.y0 + player.time.2 * s,
         current: ti.current,
         remaining: ti.remaining,
         alpha: g.alpha,
@@ -1323,24 +1420,26 @@ pub fn draw(
                 // Debajo de los controles, separada por una línea fina; mientras la isla
                 // crece, el recorte llega solo hasta su borde inferior.
                 let alpha = g.alpha * ((lyrics_p - 0.4) / 0.6).clamp(0.0, 1.0);
-                let top = EXPANDED_COMPACT.1;
-                let cy = g.y0 + (top + LYRICS_EXTRA / 2.0 - 2.0) * s;
+                let (top, extra, half) = player.lyrics;
+                let cy = g.y0 + (top + extra / 2.0 - 2.0) * s;
                 let room = g.y0 + g.h - 6.0 * s - cy;
-                paint.set_color_rgba8(255, 255, 255, (alpha * 22.0) as u8);
-                fill_rounded_rect(
-                    pixmap,
-                    &paint,
-                    g.x0 + EDGE * s,
-                    g.y0 + (top - 6.0) * s,
-                    (ISLAND_W - 2.0 * EDGE) * s,
-                    s,
-                    0.5 * s,
-                );
+                if player.divider {
+                    paint.set_color_rgba8(255, 255, 255, (alpha * 22.0) as u8);
+                    fill_rounded_rect(
+                        pixmap,
+                        &paint,
+                        g.x0 + EDGE * s,
+                        g.y0 + (top - 6.0) * s,
+                        (player.w - 2.0 * EDGE) * s,
+                        s,
+                        0.5 * s,
+                    );
+                }
                 Some(LyricsArea {
                     x: g.x0 + (EDGE + 8.0) * s,
-                    w: (ISLAND_W - 2.0 * EDGE - 16.0) * s,
+                    w: (player.w - 2.0 * EDGE - 16.0) * s,
                     cy,
-                    half_height: room.clamp(0.0, 38.0 * s),
+                    half_height: room.clamp(0.0, half * s),
                     lines: li.lines,
                     shift: li.shift,
                     sung: li.sung,
@@ -1888,9 +1987,9 @@ fn draw_progress(
 ) {
     let (bar_x, bar_cy, bar_w) = g.progress_bar();
     let h = if thick {
-        PROGRESS_THICK.1
+        player().thick.1
     } else {
-        PROGRESS_THICK.0
+        player().thick.0
     } * g.scale;
     let y = bar_cy - h / 2.0;
     let mut paint = Paint {
@@ -1986,7 +2085,14 @@ fn draw_button(
         ..Default::default()
     };
 
-    if button == Button::PlayPause {
+    let bubble = style() == IslandStyle::Bubble;
+    if button == Button::PlayPause && bubble {
+        // En la burbuja ningún botón lleva círculo: el de reproducir es más grande.
+        if hovered {
+            paint.set_color_rgba8(255, 255, 255, (alpha * 30.0) as u8);
+            fill_circle(pixmap, &paint, cx, cy, BUBBLE_PLAY_R * s);
+        }
+    } else if button == Button::PlayPause {
         // El único botón relleno: lo principal se ve primero.
         paint.set_color_rgba8(
             242,
@@ -2004,8 +2110,10 @@ fn draw_button(
         fill_circle(pixmap, &paint, cx, cy, radius * s);
     }
 
-    // Los íconos, algo más chicos que su círculo: acompañan a la isla baja.
-    let s = s * ICON_SCALE;
+    // Los íconos, algo más chicos que su círculo: acompañan a la isla baja. En la burbuja,
+    // anterior y siguiente son más grandes, sin círculo.
+    let big = bubble && matches!(button, Button::Prev | Button::Next);
+    let s = s * ICON_SCALE * if big { 1.35 } else { 1.0 };
     let [r, g, b] = color.light();
     match button {
         Button::Lyrics => {
@@ -2086,7 +2194,13 @@ fn draw_button(
             }
         }
         Button::PlayPause => {
-            paint.set_color_rgba8(17, 18, 20, a);
+            // En la burbuja va blanco y más grande, sin círculo.
+            let s = if bubble { s * 1.6 } else { s };
+            if bubble {
+                paint.set_color_rgba8(242, 242, 244, a);
+            } else {
+                paint.set_color_rgba8(17, 18, 20, a);
+            }
             if c.playing {
                 let bar_w = 3.6 * s;
                 let bar_h = 13.0 * s;
