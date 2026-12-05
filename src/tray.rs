@@ -72,6 +72,8 @@ const CMD_OUTPUT_DEFAULT: usize = 400;
 const CMD_OUTPUT: usize = 401;
 const CMD_BLUR_RADIUS: usize = 500;
 pub(crate) const CMD_ISLAND_COLOR: usize = 600;
+/// Diseños de la isla: la base más su posición en `IslandStyle::ALL`.
+const CMD_ISLAND_STYLE: usize = 610;
 /// Deslizadores: el comando es la base más el valor (ver `Item::Slider`).
 const CMD_TIMER_MINUTES: usize = 700;
 const CMD_WATER_GOAL: usize = 1000;
@@ -134,6 +136,7 @@ pub enum Command {
     TogglePinnedExpanded,
     BlurRadius(u32),
     IslandColor(crate::settings::IslandColor),
+    IslandStyle(crate::settings::IslandStyle),
 }
 
 /// Lo que el menú necesita saber para marcar las opciones actuales.
@@ -393,6 +396,20 @@ fn build_settings_items(state: &MenuState) -> Vec<Item> {
         "Activar desenfoque",
         settings.translucent,
     )];
+    items.push(Item::Group {
+        label: format!("Diseño de la isla: {}", settings.island_style.name()),
+        items: crate::settings::IslandStyle::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &style)| {
+                action(
+                    CMD_ISLAND_STYLE + i,
+                    style.name(),
+                    settings.island_style == style,
+                )
+            })
+            .collect(),
+    });
     items.push(action(
         CMD_ISLAND_COLOR,
         &format!("Color de la isla · #{:06X}", settings.island_color.rgb()),
@@ -496,7 +513,9 @@ fn id_to_command(id: usize, state: &MenuState) -> Option<Command> {
         CMD_HOTKEY_DEFAULT => Some(Command::SetHotkey(Some(hotkey::DEFAULT))),
         CMD_HOTKEY_OFF => Some(Command::SetHotkey(None)),
         _ => {
-            if let Some(i) = pick(CMD_BLUR_RADIUS, 41) {
+            if let Some(i) = pick(CMD_ISLAND_STYLE, crate::settings::IslandStyle::ALL.len()) {
+                Some(Command::IslandStyle(crate::settings::IslandStyle::ALL[i]))
+            } else if let Some(i) = pick(CMD_BLUR_RADIUS, 41) {
                 Some(Command::BlurRadius(i as u32))
             } else if let Some(i) = pick(CMD_MONITOR, state.monitors.len()) {
                 Some(Command::Monitor(i))
@@ -580,6 +599,7 @@ fn categories(state: &MenuState) -> Vec<crate::settings_ui::Category> {
             Item::Label(_) => 7,
             Item::Group { label, .. } => match label.as_str() {
                 "Pantalla" | "Desenfoque del fondo" => 1,
+                label if label.starts_with("Diseño de la isla") => 1,
                 "Mostrar letra de la canción" => 2,
                 "Dispositivos y batería" => 3,
                 "Temporizador" => 4,
@@ -1062,6 +1082,7 @@ mod settings_tests {
                     Some(Command::ToggleLyricsProjector) => state.settings.lyrics_projector ^= true,
                     Some(Command::ToggleLyricsVoice) => state.settings.lyrics_voice ^= true,
                     Some(Command::BlurRadius(value)) => state.settings.blur_radius = value,
+                    Some(Command::IslandStyle(style)) => state.settings.island_style = style,
                     Some(Command::Timer(minutes)) => {
                         state.timer = Some(format!("Temporizador · quedan {minutes}:00"))
                     }

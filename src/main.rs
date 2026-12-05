@@ -662,6 +662,7 @@ struct PendingAudioNotice {
 
 impl App {
     fn new(hwnd: HWND, monitor: HMONITOR, settings: Settings) -> Result<Self> {
+        island::set_style(settings.island_style);
         let (surface, max_surface_height, pos, scale, monitor_bounds) =
             layout_for(monitor, settings.offset_x)?;
         Ok(Self {
@@ -1559,7 +1560,13 @@ impl App {
         let moved = settings.monitor != self.settings.monitor;
         let high_refresh_changed = settings.high_refresh != self.settings.high_refresh;
         let previous_hotkey = self.settings.hotkey;
+        let restyled = settings.island_style != self.settings.island_style;
         self.settings = settings;
+        if restyled {
+            island::set_style(self.settings.island_style);
+            // La forma de reposo cambió: se vuelve a dibujar entera.
+            self.surface.drawn = None;
+        }
         if moved {
             self.relayout();
         }
@@ -2673,6 +2680,7 @@ impl App {
         };
         self.surface.clear(dirty);
         let blur_active = if self.settings.translucent
+            && !self.settings.island_style.opaque()
             && !self.hidden_by_fullscreen()
             && self.presence.value > 0.01
         {
@@ -2694,7 +2702,7 @@ impl App {
                     1.0,
                 )
             })
-        } else if !self.settings.translucent {
+        } else if !self.settings.translucent || self.settings.island_style.opaque() {
             self.backdrop.clear();
             false
         } else {
@@ -2799,6 +2807,8 @@ impl App {
                 progress,
                 accent,
                 self.update.is_some(),
+                m.cover.as_ref().map(|c| c.image.as_ref()),
+                m.playing,
             );
             // Se redibuja solo cuando la línea crece un píxel (en pausa, nunca).
             if let (true, Some(t)) = (m.playing, m.timeline) {
@@ -2814,6 +2824,8 @@ impl App {
                 None,
                 [128, 132, 142],
                 self.update.is_some(),
+                None,
+                false,
             );
         }
         if strip && self.battery_low {
@@ -2908,7 +2920,7 @@ impl App {
                 shape,
             );
             // Oculta en el borde, el proyector queda bajo la línea de tiempo.
-            let bottom = island_bottom.max(4.0 * self.scale);
+            let bottom = island_bottom.max(island::edge_strip_bottom(self.scale));
             let cx = self.pos.x + self.surface.width as i32 / 2;
             let top = self.pos.y + (bottom - 2.0 * self.scale) as i32;
             if hide_projector {
@@ -4181,6 +4193,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     Command::BlurRadius(radius) => {
                         settings.blur_radius = radius;
                         with_app(|app| app.preview_blur_radius(radius));
+                        true
+                    }
+                    Command::IslandStyle(style) => {
+                        settings.island_style = style;
+                        settings.save();
+                        with_app(|app| app.apply_settings(settings.clone()));
                         true
                     }
                     Command::IslandColor(color) => {
