@@ -86,6 +86,7 @@ Las conexiones van cifradas y solo tus equipos vinculados pueden enviarte cosas.
 - **Atajo de teclado**: **Ctrl + Alt + N** la muestra u oculta. Puedes cambiarlo o desactivarlo.
 - **Arrástrala** hacia los lados si la quieres en otro lugar del borde; doble clic la vuelve al centro.
 - **Elige la pantalla** donde va, si tienes más de una.
+- **Elige el diseño** de la isla en Configuración › Apariencia: **Tarjeta** (flotante, con la línea en el borde al reposar), **Notch** (negra y pegada al borde de la pantalla) o **Burbuja** (una píldora negra flotante). En reposo, el notch y la burbuja muestran la carátula, el avance y las barras.
 - **Personaliza el color** de la isla y el **desenfoque del fondo**, o déjala en negro opaco.
 - **Ábrela al pasar el puntero** en lugar de con un clic, si lo prefieres.
 
