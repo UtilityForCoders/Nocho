@@ -615,19 +615,26 @@ fn pump(duration: Duration) {
 #[test]
 #[ignore = "ejercita la isla real fuera de pantalla; requiere DWM y escritorio interactivo"]
 fn letra_proyectada_se_oculta_entera_en_pantalla_completa() {
-    isla_entra_y_sale_de_pantalla_completa(false);
+    isla_entra_y_sale_de_pantalla_completa(false, false);
 }
 
 #[test]
 #[ignore = "ejercita la isla real fuera de pantalla; requiere DWM y escritorio interactivo"]
 fn isla_abierta_vuelve_a_la_franja_al_salir_de_pantalla_completa() {
-    isla_entra_y_sale_de_pantalla_completa(true);
+    isla_entra_y_sale_de_pantalla_completa(true, false);
+}
+
+#[test]
+#[ignore = "ejercita la isla real fuera de pantalla; requiere DWM y escritorio interactivo"]
+fn isla_fijada_vuelve_extendida_al_salir_de_pantalla_completa() {
+    isla_entra_y_sale_de_pantalla_completa(true, true);
 }
 
 /// Con la letra proyectada, una app pasa a pantalla completa y después se vuelve a una ventana
-/// normal. `abierta`: la isla estaba abierta (no escondida en el borde) al entrar.
+/// normal (también pasa con el selector de Alt+Tab). `abierta`: la isla estaba abierta (no
+/// escondida en el borde) al entrar. `fijada`: con la versión extendida fijada.
 /// `NOCHO_TRANSLUCENT=1` usa el fondo desenfocado.
-fn isla_entra_y_sale_de_pantalla_completa(abierta: bool) {
+fn isla_entra_y_sale_de_pantalla_completa(abierta: bool, fijada: bool) {
     unsafe {
         windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -663,7 +670,7 @@ fn isla_entra_y_sale_de_pantalla_completa(abierta: bool) {
         settings.real_bars = false;
         settings.lyrics_island = false;
         settings.lyrics_projector = true;
-        settings.pinned_expanded = false;
+        settings.pinned_expanded = fijada;
         settings.hotkey = None;
         let mut app = App::new(hwnd, monitors::find(""), settings).unwrap();
         app.tray.remove();
@@ -717,14 +724,16 @@ fn isla_entra_y_sale_de_pantalla_completa(abierta: bool) {
         eprintln!("en pantalla completa: {during:?}");
 
         // Vuelve a una ventana normal: la letra debe terminar de aparecer, no quedar a medias
-        // como una sombra sin texto, y la isla debe quedar en la franja, no abierta y contraída.
+        // como una sombra sin texto, y la isla debe quedar en la franja, no abierta y contraída;
+        // fijada, vuelve abierta y extendida.
         with_app(|app| app.set_fullscreen(false));
         pump(Duration::from_millis(800));
         let after = visible_windows();
-        let (mut presence, mut island_open) = (0.0, true);
+        let (mut presence, mut island_open, mut expanded) = (0.0, true, false);
         with_app(|app| {
             presence = app.projector.as_ref().map_or(0.0, |p| p.presence());
             island_open = app.visible || app.presence.value > 0.0;
+            expanded = app.spring.target() >= 1.0;
         });
         eprintln!(
             "al salir: {after:?}, letra a la vista {presence:.2}, isla abierta {island_open}"
@@ -737,17 +746,23 @@ fn isla_entra_y_sale_de_pantalla_completa(abierta: bool) {
         let _ = DestroyWindow(hwnd);
         APP.with(|cell| cell.borrow_mut().take());
         assert!(
-            before.iter().any(|c| c.ends_with("Letra")),
-            "la letra debía estar proyectada: {before:?}"
-        );
-        assert!(
             during.is_empty(),
             "en pantalla completa no debe quedar nada visible: {during:?}"
         );
-        assert!(
-            presence > 0.99,
-            "al volver, la letra debe terminar de aparecer: {presence:.2}"
-        );
-        assert!(!island_open, "al volver, la isla debe quedar en la franja");
+        if fijada {
+            // Extendida, la letra va dentro de la isla y no se proyecta debajo.
+            assert!(island_open, "fijada, la isla debe volver abierta");
+            assert!(expanded, "fijada, la isla debe volver extendida");
+        } else {
+            assert!(
+                before.iter().any(|c| c.ends_with("Letra")),
+                "la letra debía estar proyectada: {before:?}"
+            );
+            assert!(
+                presence > 0.99,
+                "al volver, la letra debe terminar de aparecer: {presence:.2}"
+            );
+            assert!(!island_open, "al volver, la isla debe quedar en la franja");
+        }
     }
 }
