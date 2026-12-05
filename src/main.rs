@@ -1809,9 +1809,11 @@ impl App {
             // Se olvidó el puntero sin pasar por `set_hovered`, así que no queda programada la
             // vuelta a la franja: al salir de la pantalla completa la isla reaparecía abierta y
             // contraída, y se expandía con solo acercar el mouse. Vuelve al reposo, encogida en
-            // la franja, también con los controles fijados: reabrirse sola al volver a una
-            // ventana se ve brusco. Un clic en la franja la abre como siempre.
-            self.idle_hidden = true;
+            // la franja, salvo con la versión extendida fijada: el selector de Alt+Tab cuenta
+            // como pantalla completa, y al cambiar de ventana la isla fijada desaparecía. Esa
+            // vuelve abierta y extendida (la ventana igual se oculta mientras tanto, para no
+            // dejar sombras sobre el selector).
+            self.idle_hidden = !self.settings.pinned_expanded;
             self.spring.reset(0.0);
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), COLLAPSE_TIMER);
