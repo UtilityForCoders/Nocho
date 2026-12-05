@@ -72,6 +72,8 @@ const CMD_OUTPUT_DEFAULT: usize = 400;
 const CMD_OUTPUT: usize = 401;
 const CMD_BLUR_RADIUS: usize = 500;
 pub(crate) const CMD_ISLAND_COLOR: usize = 600;
+/// Diseños de la isla: la base más su posición en `IslandStyle::ALL`.
+const CMD_ISLAND_STYLE: usize = 610;
 /// Deslizadores: el comando es la base más el valor (ver `Item::Slider`).
 const CMD_TIMER_MINUTES: usize = 700;
 const CMD_WATER_GOAL: usize = 1000;
@@ -134,6 +136,7 @@ pub enum Command {
     TogglePinnedExpanded,
     BlurRadius(u32),
     IslandColor(crate::settings::IslandColor),
+    IslandStyle(crate::settings::IslandStyle),
 }
 
 /// Lo que el menú necesita saber para marcar las opciones actuales.
@@ -393,6 +396,20 @@ fn build_settings_items(state: &MenuState) -> Vec<Item> {
         "Activar desenfoque",
         settings.translucent,
     )];
+    items.push(Item::Group {
+        label: format!("Diseño de la isla: {}", settings.island_style.name()),
+        items: crate::settings::IslandStyle::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &style)| {
+                action(
+                    CMD_ISLAND_STYLE + i,
+                    style.name(),
+                    settings.island_style == style,
+                )
+            })
+            .collect(),
+    });
     items.push(action(
         CMD_ISLAND_COLOR,
         &format!("Color de la isla · #{:06X}", settings.island_color.rgb()),
@@ -496,7 +513,9 @@ fn id_to_command(id: usize, state: &MenuState) -> Option<Command> {
         CMD_HOTKEY_DEFAULT => Some(Command::SetHotkey(Some(hotkey::DEFAULT))),
         CMD_HOTKEY_OFF => Some(Command::SetHotkey(None)),
         _ => {
-            if let Some(i) = pick(CMD_BLUR_RADIUS, 41) {
+            if let Some(i) = pick(CMD_ISLAND_STYLE, crate::settings::IslandStyle::ALL.len()) {
+                Some(Command::IslandStyle(crate::settings::IslandStyle::ALL[i]))
+            } else if let Some(i) = pick(CMD_BLUR_RADIUS, 41) {
                 Some(Command::BlurRadius(i as u32))
             } else if let Some(i) = pick(CMD_MONITOR, state.monitors.len()) {
                 Some(Command::Monitor(i))
@@ -580,6 +599,7 @@ fn categories(state: &MenuState) -> Vec<crate::settings_ui::Category> {
             Item::Label(_) => 7,
             Item::Group { label, .. } => match label.as_str() {
                 "Pantalla" | "Desenfoque del fondo" => 1,
+                label if label.starts_with("Diseño de la isla") => 1,
                 "Mostrar letra de la canción" => 2,
                 "Dispositivos y batería" => 3,
                 "Temporizador" => 4,
@@ -801,75 +821,191 @@ pub fn battery_group_items(
         .collect()
 }
 
-/// Menú contextual sobre la isla: opciones de salida de audio y centrar en la pantalla.
-pub fn show_island_menu(
-    app: Option<&str>,
-    outputs: &[Output],
-    current: Option<&str>,
-    unavailable: Option<&str>,
-    is_centered: bool,
-    pinned_expanded: bool,
-    water: Option<&str>,
-) -> Option<IslandMenuChoice> {
-    let mut items = vec![
-        Item::Action {
-            id: CMD_SHARE,
-            label: "Compartir cerca…".to_string(),
-            checked: false,
-        },
-        Item::Separator,
-    ];
-    // Con los recordatorios de agua activados: anotar un vaso sin esperar el aviso.
-    if let Some(label) = water {
-        items.push(Item::Action {
-            id: CMD_WATER_GLASS,
-            label: label.to_string(),
-            checked: false,
-        });
-        items.push(Item::Separator);
-    }
-    items.push(Item::Action {
-        id: CMD_PIN_EXPANDED,
-        label: "Fijar versión extendida".to_string(),
-        checked: pinned_expanded,
-    });
-    items.push(Item::Separator);
-    if let Some(app) = app {
-        items.push(Item::Label(format!("Salida de audio de {app}")));
-        items.push(Item::Separator);
-        if let Some(reason) = unavailable {
-            items.push(Item::Label(reason.to_string()));
-        } else {
-            items.push(Item::Action {
-                id: CMD_OUTPUT_DEFAULT,
-                label: "Predeterminada del sistema".to_string(),
-                checked: current.is_none(),
-            });
-            for (i, o) in outputs.iter().enumerate() {
-                items.push(Item::Action {
-                    id: CMD_OUTPUT + i,
-                    label: o.name.clone(),
-                    checked: current == Some(o.id.as_str()),
-                });
+/// Qué muestra el menú de la isla.
+pub struct IslandMenu<'a> {
+    /// Nombre de la app que suena (sin música no hay salida que elegir).
+    pub app: Option<&'a str>,
+    pub outputs: &'a [Output],
+    /// Salida elegida para la app; `None` = la predeterminada del sistema.
+    pub current: Option<&'a str>,
+    /// Por qué no se puede elegir la salida, si no se puede.
+    pub unavailable: Option<&'a str>,
+    /// Nombre de la salida predeterminada del sistema, para mostrar a cuál va.
+    pub default_name: Option<&'a str>,
+    pub is_centered: bool,
+    pub pinned_expanded: bool,
+    pub water: Option<&'a str>,
+    /// El botón de la salida de audio: solo las salidas, sin el resto del menú.
+    pub outputs_only: bool,
+    /// Dónde abrirlo (píxeles de pantalla); `None` = junto al cursor.
+    pub anchor: Option<windows::Win32::Foundation::POINT>,
+}
+
+/// Menús de la isla, con su estilo. El clic derecho muestra Compartir cerca, el vaso de agua,
+/// fijar la versión extendida y centrar; el botón de la salida de audio, solo las salidas.
+pub fn show_island_menu(menu: IslandMenu) -> Option<IslandMenuChoice> {
+    let IslandMenu {
+        app,
+        outputs,
+        current,
+        unavailable,
+        default_name,
+        is_centered,
+        pinned_expanded,
+        water,
+        outputs_only,
+        anchor,
+    } = menu;
+    if outputs_only {
+        let items = output_items(app?, outputs, current, unavailable, default_name);
+        return match menu::show_island(items, anchor)? {
+            CMD_OUTPUT_DEFAULT => Some(IslandMenuChoice::Output(None)),
+            id if (CMD_OUTPUT..CMD_OUTPUT + outputs.len()).contains(&id) => {
+                Some(IslandMenuChoice::Output(Some(id - CMD_OUTPUT)))
             }
-        }
-        items.push(Item::Separator);
+            _ => None,
+        };
     }
-    items.push(Item::Action {
-        id: CMD_CENTER,
-        label: "Centrar en la pantalla".to_string(),
-        checked: is_centered,
-    });
-    match menu::show(items)? {
+    let items = island_items(water, pinned_expanded, is_centered);
+    match menu::show_island(items, anchor)? {
         CMD_SHARE => Some(IslandMenuChoice::Share),
         CMD_WATER_GLASS => Some(IslandMenuChoice::Water),
         CMD_PIN_EXPANDED => Some(IslandMenuChoice::TogglePinnedExpanded),
         CMD_CENTER => Some(IslandMenuChoice::Center),
-        CMD_OUTPUT_DEFAULT => Some(IslandMenuChoice::Output(None)),
-        id if (CMD_OUTPUT..CMD_OUTPUT + outputs.len()).contains(&id) => {
-            Some(IslandMenuChoice::Output(Some(id - CMD_OUTPUT)))
-        }
         _ => None,
+    }
+}
+
+/// Opciones del clic derecho sobre la isla.
+fn island_items(water: Option<&str>, pinned_expanded: bool, is_centered: bool) -> Vec<Item> {
+    use crate::island::NoticeIcon;
+    let mut items = vec![Item::Choice {
+        id: CMD_SHARE,
+        label: "Compartir cerca…".to_string(),
+        icon: NoticeIcon::Share,
+        checked: false,
+        radio: false,
+    }];
+    // Con los recordatorios de agua activados: anotar un vaso sin esperar el aviso.
+    if let Some(label) = water {
+        items.push(Item::Choice {
+            id: CMD_WATER_GLASS,
+            label: label.to_string(),
+            icon: NoticeIcon::Water,
+            checked: false,
+            radio: false,
+        });
+    }
+    items.push(Item::Separator);
+    items.push(Item::Choice {
+        id: CMD_PIN_EXPANDED,
+        label: "Fijar versión extendida".to_string(),
+        icon: NoticeIcon::Pin,
+        checked: pinned_expanded,
+        radio: false,
+    });
+    items.push(Item::Choice {
+        id: CMD_CENTER,
+        label: "Centrar en la pantalla".to_string(),
+        icon: NoticeIcon::Center,
+        checked: is_centered,
+        radio: false,
+    });
+    items
+}
+
+/// Ícono de una salida de audio según su nombre: audífonos, una pantalla (HDMI, DisplayPort)
+/// o, si no se reconoce, un parlante.
+fn output_icon(name: &str) -> crate::island::NoticeIcon {
+    use crate::island::NoticeIcon;
+    let name = name.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| name.contains(w));
+    if has(&[
+        "auricular",
+        "audífono",
+        "audifono",
+        "headphone",
+        "headset",
+        "airpods",
+        "buds",
+        "cascos",
+    ]) {
+        NoticeIcon::Audio
+    } else if has(&[
+        "hdmi",
+        "displayport",
+        "display audio",
+        "nvidia high definition",
+        "amd high definition",
+        "intel(r) display",
+        "monitor",
+    ]) {
+        NoticeIcon::Monitor
+    } else {
+        NoticeIcon::Speaker
+    }
+}
+
+/// Salidas de audio de la app que suena, con la elegida marcada. La predeterminada dice a qué
+/// salida va ahora, para no tener que adivinarlo.
+fn output_items(
+    app: &str,
+    outputs: &[Output],
+    current: Option<&str>,
+    unavailable: Option<&str>,
+    default_name: Option<&str>,
+) -> Vec<Item> {
+    use crate::island::NoticeIcon;
+    let mut items = vec![Item::Label(
+        format!("Salida de audio · {app}").to_uppercase(),
+    )];
+    if let Some(reason) = unavailable {
+        items.push(Item::Label(reason.to_string()));
+        return items;
+    }
+    let default = match default_name {
+        Some(name) => format!("Predeterminada · {}", output_name(name)),
+        None => "Predeterminada del sistema".to_string(),
+    };
+    items.push(Item::Choice {
+        id: CMD_OUTPUT_DEFAULT,
+        label: default,
+        icon: default_name.map_or(NoticeIcon::Speaker, output_icon),
+        checked: current.is_none(),
+        radio: true,
+    });
+    items.push(Item::Separator);
+    for (i, o) in outputs.iter().enumerate() {
+        items.push(Item::Choice {
+            id: CMD_OUTPUT + i,
+            label: output_name(&o.name).to_string(),
+            icon: output_icon(&o.name),
+            checked: current == Some(o.id.as_str()),
+            radio: true,
+        });
+    }
+    items
+}
+
+/// Nombre de una salida sin el del controlador entre paréntesis ("Salida digital (High
+/// Definition Audio Device)" → "Salida digital"), que no ayuda a reconocerla. Un paréntesis
+/// con el modelo ("Auriculares (TE-C)") se conserva.
+fn output_name(name: &str) -> &str {
+    let generic = [
+        "high definition audio",
+        "audio device",
+        "realtek",
+        "usb audio",
+    ];
+    match name.rfind(" (") {
+        Some(at)
+            if generic
+                .iter()
+                .any(|g| name[at..].to_lowercase().contains(g)) =>
+        {
+            &name[..at]
+        }
+        _ => name,
     }
 }
 
@@ -1062,6 +1198,7 @@ mod settings_tests {
                     Some(Command::ToggleLyricsProjector) => state.settings.lyrics_projector ^= true,
                     Some(Command::ToggleLyricsVoice) => state.settings.lyrics_voice ^= true,
                     Some(Command::BlurRadius(value)) => state.settings.blur_radius = value,
+                    Some(Command::IslandStyle(style)) => state.settings.island_style = style,
                     Some(Command::Timer(minutes)) => {
                         state.timer = Some(format!("Temporizador · quedan {minutes}:00"))
                     }
@@ -1079,5 +1216,69 @@ mod settings_tests {
             (categories(&state), false)
         })
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod island_menu_tests {
+    use super::*;
+    use crate::island::NoticeIcon;
+
+    #[test]
+    fn nombres_e_iconos_de_las_salidas() {
+        assert_eq!(
+            output_name("Salida digital (High Definition Audio Device)"),
+            "Salida digital"
+        );
+        assert_eq!(
+            output_name("Legion 27Q-10 (NVIDIA High Definition Audio)"),
+            "Legion 27Q-10"
+        );
+        assert_eq!(output_name("Altavoces (Realtek(R) Audio)"), "Altavoces");
+        assert_eq!(output_name("Auriculares (TE-C)"), "Auriculares (TE-C)");
+        assert_eq!(output_name("Parlante"), "Parlante");
+        assert!(output_icon("Auriculares (TE-C)") == NoticeIcon::Audio);
+        assert!(output_icon("Legion 27Q-10 (NVIDIA High Definition Audio)") == NoticeIcon::Monitor);
+        assert!(output_icon("Altavoces (Realtek(R) Audio)") == NoticeIcon::Speaker);
+    }
+
+    /// Dibuja los menús de la isla y los guarda como BMP en la carpeta de `NOCHO_CAPTURAS` (se
+    /// ignora por defecto: sirve para revisar el diseño a ojo).
+    #[test]
+    #[ignore]
+    fn capturar_menus_de_la_isla() {
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let dir = std::path::PathBuf::from(
+            std::env::var("NOCHO_CAPTURAS").unwrap_or_else(|_| "capturas".into()),
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        let outputs = [
+            ("{a}", "Auriculares (TE-C)"),
+            ("{b}", "Legion 27Q-10 (NVIDIA High Definition Audio)"),
+            ("{c}", "Salida digital (High Definition Audio Device)"),
+        ]
+        .map(|(id, name)| Output {
+            id: id.into(),
+            name: name.into(),
+        });
+        crate::menu::capture_island(
+            output_items(
+                "Spotify",
+                &outputs,
+                Some("{a}"),
+                None,
+                Some("Altavoces (Realtek(R) Audio)"),
+            ),
+            &dir.join("menu-salidas.bmp"),
+        );
+        crate::menu::capture_island(
+            island_items(Some("Anotar vaso de agua · 750 de 2000 ml"), true, true),
+            &dir.join("menu-isla.bmp"),
+        );
     }
 }

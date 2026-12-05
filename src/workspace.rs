@@ -5,7 +5,7 @@
 //! Música, Compartir y Temporizador (la activa con su nombre, las demás solo con el ícono);
 //! a la derecha, lo propio de la página (la salida de audio o el interruptor de recepción) y
 //! los indicadores de batería y actualización. El contenido empieza en `CONTENT_Y`.
-use crate::island::{self, Hit, LabelArea, NoticeIcon, EDGE, ISLAND_W};
+use crate::island::{self, Hit, LabelArea, NoticeIcon, EDGE};
 use crate::text::LabelStyle;
 use tiny_skia::{PathBuilder, Pixmap};
 
@@ -148,6 +148,39 @@ const MODES_Y: f32 = CHIPS_Y + CHIP_H + GAP;
 const MODE_H: f32 = 36.0;
 pub const TIMER_HEIGHT: f32 = MODES_Y + MODE_H + 12.0;
 
+/// Burbuja: alto de las páginas, abajo de todo, y lo que suman al alto de cada página.
+pub const PAGER_H: f32 = 28.0;
+pub const PAGER_SPACE: f32 = PAGER_H + 10.0;
+/// Separación entre el borde inferior de la burbuja y las páginas.
+const PAGER_BOTTOM: f32 = 14.0;
+/// Ancho de una página sin nombre (solo el ícono) en la burbuja.
+const PAGER_ICON_W: f32 = 32.0;
+
+/// La burbuja no lleva cabecera con pestañas: las páginas van abajo y arriba solo un título.
+fn bubble() -> bool {
+    island::style() == crate::settings::IslandStyle::Bubble
+}
+
+/// Ancho lógico de la isla abierta en el diseño actual.
+fn width() -> f32 {
+    island::width()
+}
+
+/// Alto lógico de una página que no es el reproductor (en la música, sin nada sonando). En la
+/// burbuja suma las páginas de abajo.
+pub fn page_height(page: Page) -> f32 {
+    let base = match page {
+        Page::Music => EMPTY_HEIGHT,
+        Page::Share => SHARE_HEIGHT,
+        Page::Timer => TIMER_HEIGHT,
+    };
+    if bubble() {
+        base + PAGER_SPACE
+    } else {
+        base
+    }
+}
+
 /// Centro vertical lógico de la cabecera; ahí van también la batería y la actualización.
 pub const fn header_center_y() -> f32 {
     TAB_Y + TAB_H / 2.0
@@ -162,8 +195,28 @@ fn tab_width(tab: Page) -> f32 {
     }
 }
 
-/// Rectángulo lógico de cada pestaña en el control segmentado.
-fn tab_rect(page: Page, tab: Page) -> [f32; 4] {
+/// Rectángulo lógico de cada pestaña en el control segmentado. En la burbuja las páginas van
+/// centradas abajo, según el alto `height` de la isla.
+fn tab_rect(page: Page, tab: Page, height: f32) -> [f32; 4] {
+    if bubble() {
+        let widths = Page::ALL.map(|p| {
+            if p == page {
+                tab_width(p) - 6.0
+            } else {
+                PAGER_ICON_W
+            }
+        });
+        let total: f32 = widths.iter().sum::<f32>() + 4.0 * (widths.len() - 1) as f32;
+        let mut x = (width() - total) / 2.0;
+        let y = height - PAGER_BOTTOM - PAGER_H;
+        for (current, w) in Page::ALL.into_iter().zip(widths) {
+            if current == tab {
+                return [x, y, w, PAGER_H];
+            }
+            x += w + 4.0;
+        }
+        unreachable!()
+    }
     let mut x = EDGE + TAB_INSET;
     for current in Page::ALL {
         let w = if current == page {
@@ -181,20 +234,22 @@ fn tab_rect(page: Page, tab: Page) -> [f32; 4] {
 
 /// Fondo del control segmentado.
 fn tabs_rect(page: Page) -> [f32; 4] {
-    let [x, _, w, _] = tab_rect(page, Page::Timer);
+    let [x, _, w, _] = tab_rect(page, Page::Timer, 0.0);
     [EDGE, TAB_Y, x + w + TAB_INSET - EDGE, TAB_H]
 }
 
 /// Centro lógico de la pestaña `tab` con `page` activa, relativo a la esquina de la isla.
 #[cfg(test)]
 pub fn tab_center(page: Page, tab: Page) -> (f32, f32) {
-    let [x, y, w, h] = tab_rect(page, tab);
+    let [x, y, w, h] = tab_rect(page, tab, 0.0);
     (x + w / 2.0, y + h / 2.0)
 }
 
 /// Borde derecho lógico de lo que va en la cabecera, antes de los indicadores.
 fn header_right(layout: &Layout) -> f32 {
-    ISLAND_W - EDGE - layout.indicators_w
+    // En la burbuja los indicadores van abajo, junto a las páginas.
+    let indicators = if bubble() { 0.0 } else { layout.indicators_w };
+    width() - EDGE - indicators
 }
 
 /// Botón de la salida de audio, en la cabecera de la música.
@@ -206,6 +261,14 @@ fn output_rect(layout: &Layout) -> [f32; 4] {
     [right - w, TAB_Y + 2.0, w, TAB_H - 4.0]
 }
 
+/// Esquina inferior izquierda del botón de la salida de audio, en píxeles físicos de la ventana:
+/// su menú se abre justo debajo.
+pub fn output_anchor(bounds: (f32, f32, f32, f32, f32), scale: f32, layout: &Layout) -> (f32, f32) {
+    let (left, top, _, _, _) = bounds;
+    let [x, y, _, h] = output_rect(layout);
+    (left + x * scale, top + (y + h + 6.0) * scale)
+}
+
 /// Interruptor de recepción, en la cabecera de Compartir.
 fn receiving_rect(layout: &Layout) -> [f32; 4] {
     let w = 96.0;
@@ -213,7 +276,7 @@ fn receiving_rect(layout: &Layout) -> [f32; 4] {
 }
 
 fn row(y: f32, h: f32) -> [f32; 4] {
-    [EDGE, y, ISLAND_W - 2.0 * EDGE, h]
+    [EDGE, y, width() - 2.0 * EDGE, h]
 }
 
 /// Parte `[x, y, w, h]` en `n` columnas iguales separadas por `GAP`.
@@ -253,22 +316,23 @@ fn zone_buttons(layout: &Layout) -> Vec<(Hit, [f32; 4])> {
     }
 }
 
-fn regions(width: f32, layout: &Layout) -> Vec<(Hit, [f32; 4])> {
-    let _ = width;
+fn regions(height: f32, layout: &Layout) -> Vec<(Hit, [f32; 4])> {
     let mut regions: Vec<(Hit, [f32; 4])> = Page::ALL
         .iter()
-        .map(|&tab| (Hit::Tab(tab), tab_rect(layout.page, tab)))
+        .map(|&tab| (Hit::Tab(tab), tab_rect(layout.page, tab, height)))
         .collect();
     match layout.page {
         Page::Music => {
-            if layout.output {
+            // En la burbuja la salida de audio se elige con el clic derecho.
+            if layout.output && !bubble() {
                 regions.push((Hit::Output, output_rect(layout)));
             }
             if layout.empty_music {
                 let tiles = row(EMPTY_TILES_Y, TILE_H);
+                let quick = quick_tiles();
                 regions.extend(
-                    columns(tiles, 3)
-                        .zip([Quick::Timer, Quick::Water, Quick::Share])
+                    columns(tiles, quick.len())
+                        .zip(quick.iter().copied())
                         .map(|(rect, quick)| (Hit::Quick(quick), rect)),
                 );
             }
@@ -296,7 +360,7 @@ fn regions(width: f32, layout: &Layout) -> Vec<(Hit, [f32; 4])> {
             if layout.timer_running {
                 regions.push((
                     Hit::Timer(TimerAction::Stop),
-                    [ISLAND_W - EDGE - 112.0, CONTENT_Y + 10.0, 112.0, 40.0],
+                    [width() - EDGE - 112.0, CONTENT_Y + 10.0, 112.0, 40.0],
                 ));
             } else {
                 regions.extend(
@@ -321,9 +385,9 @@ pub fn hit_test(
     x: f32,
     y: f32,
 ) -> Option<Hit> {
-    let (left, top, width, _, _) = bounds;
+    let (left, top, _, height, _) = bounds;
     let (x, y) = ((x - left) / scale, (y - top) / scale);
-    regions(width / scale, layout)
+    regions(height / scale, layout)
         .into_iter()
         .find(|(_, [rx, ry, w, h])| x >= *rx && x <= rx + w && y >= *ry && y <= ry + h)
         .map(|(hit, _)| hit)
@@ -621,8 +685,8 @@ pub fn draw(
     view: &View,
     color: crate::settings::IslandColor,
 ) -> Vec<LabelArea> {
-    let (left, top, width, _, _) = bounds;
-    let width = width / scale;
+    let (left, top, _, height, _) = bounds;
+    let height = height / scale;
     let layout = &view.layout;
     let accent = color.light();
     let mut c = Canvas {
@@ -635,15 +699,36 @@ pub fn draw(
     };
     let hover = |hit: Hit| hovered == Some(hit);
 
-    // Control segmentado: la pestaña activa con relleno y su nombre.
-    c.fill(WHITE, 16.0, tabs_rect(layout.page), 12.0);
+    // Control segmentado: la pestaña activa con relleno y su nombre. En la burbuja son las
+    // páginas de abajo, sin fondo, y arriba va el nombre de la página.
+    let bubble = bubble();
+    let tab_r = if bubble { PAGER_H / 2.0 } else { 9.0 };
+    if bubble {
+        let title = match layout.page {
+            Page::Music if !layout.empty_music => None,
+            Page::Music => Some("Música"),
+            Page::Share => Some("Compartir"),
+            Page::Timer => Some("Temporizador"),
+        };
+        if let Some(title) = title {
+            c.label(
+                title,
+                [EDGE + 6.0, TAB_Y + (TAB_H - 22.0) / 2.0, 200.0, 22.0],
+                LabelStyle::Heading,
+                1.0,
+                false,
+            );
+        }
+    } else {
+        c.fill(WHITE, 16.0, tabs_rect(layout.page), 12.0);
+    }
     for tab in Page::ALL {
-        let rect @ [x, y, w, h] = tab_rect(layout.page, tab);
+        let rect @ [x, y, w, h] = tab_rect(layout.page, tab, height);
         let active = tab == layout.page;
         if active {
-            c.fill(WHITE, 38.0, rect, 9.0);
+            c.fill(WHITE, if bubble { 30.0 } else { 38.0 }, rect, tab_r);
         } else if hover(Hit::Tab(tab)) {
-            c.fill(WHITE, 18.0, rect, 9.0);
+            c.fill(WHITE, 18.0, rect, tab_r);
         }
         let (icon, name) = match tab {
             Page::Music => (NoticeIcon::Music, "Música"),
@@ -666,7 +751,7 @@ pub fn draw(
 
     match layout.page {
         Page::Music => {
-            if layout.output {
+            if layout.output && !bubble {
                 let rect @ [x, y, w, h] = output_rect(layout);
                 if w > 60.0 {
                     c.fill(
@@ -694,8 +779,17 @@ pub fn draw(
         Page::Share => draw_share(&mut c, view, accent, hovered),
         Page::Timer => draw_timer(&mut c, view, accent, hovered),
     }
-    let _ = width;
     c.labels
+}
+
+/// Atajos de la música sin nada sonando. La burbuja es más angosta y ya tiene el temporizador
+/// en las páginas de abajo: quedan dos, con lugar para sus textos.
+fn quick_tiles() -> &'static [Quick] {
+    if bubble() {
+        &[Quick::Water, Quick::Share]
+    } else {
+        &[Quick::Timer, Quick::Water, Quick::Share]
+    }
 }
 
 fn draw_empty_music(c: &mut Canvas, view: &View, accent: [u8; 3], hovered: Option<Hit>) {
@@ -709,7 +803,7 @@ fn draw_empty_music(c: &mut Canvas, view: &View, accent: [u8; 3], hovered: Optio
         0.95,
     );
     let text_x = EDGE + 52.0 + 14.0;
-    let text_w = ISLAND_W - EDGE - text_x;
+    let text_w = width() - EDGE - text_x;
     c.label(
         "Nada sonando",
         [text_x, CONTENT_Y + 6.0, text_w, 20.0],
@@ -725,7 +819,8 @@ fn draw_empty_music(c: &mut Canvas, view: &View, accent: [u8; 3], hovered: Optio
         true,
     );
     let tiles = row(EMPTY_TILES_Y, TILE_H);
-    for (rect, quick) in columns(tiles, 3).zip([Quick::Timer, Quick::Water, Quick::Share]) {
+    let quick = quick_tiles();
+    for (rect, quick) in columns(tiles, quick.len()).zip(quick.iter().copied()) {
         let [x, y, w, h] = rect;
         let hover = hovered == Some(Hit::Quick(quick));
         c.fill(WHITE, if hover { 30.0 } else { 14.0 }, rect, 14.0);
@@ -1052,7 +1147,7 @@ fn draw_timer(c: &mut Canvas, view: &View, accent: [u8; 3], hovered: Option<Hit>
             [
                 EDGE + 4.0,
                 CONTENT_Y + 44.0,
-                ISLAND_W - 2.0 * EDGE - 130.0,
+                width() - 2.0 * EDGE - 130.0,
                 16.0,
             ],
             LabelStyle::Caption,
@@ -1060,7 +1155,7 @@ fn draw_timer(c: &mut Canvas, view: &View, accent: [u8; 3], hovered: Option<Hit>
             true,
         );
         let stop = Hit::Timer(TimerAction::Stop);
-        let rect = [ISLAND_W - EDGE - 112.0, CONTENT_Y + 10.0, 112.0, 40.0];
+        let rect = [width() - EDGE - 112.0, CONTENT_Y + 10.0, 112.0, 40.0];
         c.icon_button(rect, accent, false, hover(stop), None, "Detener");
         for (rect, minutes) in columns(row(MODES_Y, MODE_H), MINUTES.len()).zip(MINUTES) {
             chip_style(
@@ -1137,6 +1232,7 @@ pub fn draw_volume(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::island::ISLAND_W;
 
     fn layouts() -> Vec<(Layout, f32)> {
         let base = Layout::default();
@@ -1202,7 +1298,7 @@ mod tests {
     fn botones_y_acciones_coinciden_a_distintos_dpi() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for (layout, height) in layouts() {
-                let regions = regions(ISLAND_W, &layout);
+                let regions = regions(height, &layout);
                 for (index, (hit, [x, y, w, h])) in regions.iter().enumerate() {
                     assert!(
                         *x >= EDGE - 0.01 && x + w <= ISLAND_W - EDGE + 0.01,

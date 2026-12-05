@@ -123,6 +123,16 @@ const BATTERY_HOVER_TIMER: usize = 10;
 const BATTERY_HOVER_MS: u32 = 450;
 /// Recordatorio de tomar agua, cada tantos minutos como diga el ajuste.
 const WATER_TIMER: usize = 11;
+/// Mientras se ve la letra con la isla escondida, mira cada tanto si el mouse se acerca a ella
+/// (la letra deja pasar el mouse, así que no recibe sus mensajes).
+const NEAR_TIMER: usize = 12;
+const NEAR_MS: u32 = 120;
+/// Un clic en el botón de la salida de audio que cerró su menú hace menos que esto no lo reabre.
+const OUTPUT_RECLICK: Duration = Duration::from_millis(500);
+/// Una pausa entre versos más larga que esto muestra la cuenta hasta el próximo.
+const INSTRUMENTAL_SECS: f32 = 6.0;
+/// Tanto antes de que empiece, la pausa deja ver el próximo verso, sin cantar todavía.
+const UPCOMING_SECS: f32 = 2.0;
 
 /// Resorte de la expansión (rigidez, amortiguación): rápido, con un pequeño rebote.
 const EXPAND_SPRING: (f32, f32) = (260.0, 22.0);
@@ -616,6 +626,10 @@ struct App {
     audio_notice_pending: Option<PendingAudioNotice>,
     share_notice_pending: Option<(String, String)>,
     tray_menu_open: bool,
+    /// El mouse está cerca de la píldora de la letra: se aclara para dejar ver lo de abajo.
+    lyric_near: bool,
+    /// Corre `NEAR_TIMER`, que mira dónde está el mouse mientras se ve la letra.
+    near_timer: bool,
     /// Nombre de la salida de audio actual, para avisar solo cuando de verdad cambia.
     audio_device: Option<String>,
     /// Cuenta en marcha: temporizador, cronómetro o fase del Pomodoro.
@@ -662,6 +676,7 @@ struct PendingAudioNotice {
 
 impl App {
     fn new(hwnd: HWND, monitor: HMONITOR, settings: Settings) -> Result<Self> {
+        island::set_style(settings.island_style);
         let (surface, max_surface_height, pos, scale, monitor_bounds) =
             layout_for(monitor, settings.offset_x)?;
         Ok(Self {
@@ -720,6 +735,8 @@ impl App {
             audio_notice_pending: None,
             share_notice_pending: None,
             tray_menu_open: false,
+            lyric_near: false,
+            near_timer: false,
             audio_device: None,
             timer: None,
             water: water::Water::load(),
@@ -1559,7 +1576,13 @@ impl App {
         let moved = settings.monitor != self.settings.monitor;
         let high_refresh_changed = settings.high_refresh != self.settings.high_refresh;
         let previous_hotkey = self.settings.hotkey;
+        let restyled = settings.island_style != self.settings.island_style;
         self.settings = settings;
+        if restyled {
+            island::set_style(self.settings.island_style);
+            // La forma de reposo cambió: se vuelve a dibujar entera.
+            self.surface.drawn = None;
+        }
         if moved {
             self.relayout();
         }
@@ -1580,6 +1603,22 @@ impl App {
         self.start_animation();
         self.update_visibility();
         self.redraw();
+    }
+
+    /// El mouse se acercó a la letra o se alejó de ella: se aclara o vuelve a verse.
+    fn check_lyric_near(&mut self) {
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_err() {
+            return;
+        }
+        let near = self
+            .projector
+            .as_ref()
+            .is_some_and(|p| p.is_near(point.x, point.y));
+        if near != self.lyric_near {
+            self.lyric_near = near;
+            self.redraw();
+        }
     }
 
     /// Previsualiza la intensidad sin cambiar la decisión de activar el desenfoque.
@@ -1809,9 +1848,11 @@ impl App {
             // Se olvidó el puntero sin pasar por `set_hovered`, así que no queda programada la
             // vuelta a la franja: al salir de la pantalla completa la isla reaparecía abierta y
             // contraída, y se expandía con solo acercar el mouse. Vuelve al reposo, encogida en
-            // la franja, también con los controles fijados: reabrirse sola al volver a una
-            // ventana se ve brusco. Un clic en la franja la abre como siempre.
-            self.idle_hidden = true;
+            // la franja, salvo con la versión extendida fijada: el selector de Alt+Tab cuenta
+            // como pantalla completa, y al cambiar de ventana la isla fijada desaparecía. Esa
+            // vuelve abierta y extendida (la ventana igual se oculta mientras tanto, para no
+            // dejar sombras sobre el selector).
+            self.idle_hidden = !self.settings.pinned_expanded;
             self.spring.reset(0.0);
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), COLLAPSE_TIMER);
@@ -2443,7 +2484,12 @@ impl App {
             Some(Hit::Cover) => media::next_session(),
             Some(Hit::Battery) | None => {}
             Some(Hit::Update) => return Deferred::Update(self.update.clone()),
-            Some(Hit::Output) => return Deferred::IslandMenu,
+            // Con el menú abierto, el clic en el botón lo cierra al apretar: al soltar no debe
+            // volver a abrirlo.
+            Some(Hit::Output) if !menu::closed_by_click(OUTPUT_RECLICK) => {
+                return Deferred::OutputMenu
+            }
+            Some(Hit::Output) => {}
             Some(Hit::Quick(workspace::Quick::Timer)) => self.select_page(workspace::Page::Timer),
             Some(Hit::Quick(workspace::Quick::Share)) => self.select_page(workspace::Page::Share),
             Some(Hit::Quick(workspace::Quick::Water)) => {
@@ -2673,6 +2719,7 @@ impl App {
         };
         self.surface.clear(dirty);
         let blur_active = if self.settings.translucent
+            && !self.settings.island_style.opaque()
             && !self.hidden_by_fullscreen()
             && self.presence.value > 0.01
         {
@@ -2694,7 +2741,7 @@ impl App {
                     1.0,
                 )
             })
-        } else if !self.settings.translucent {
+        } else if !self.settings.translucent || self.settings.island_style.opaque() {
             self.backdrop.clear();
             false
         } else {
@@ -2769,7 +2816,7 @@ impl App {
                 );
                 // El volumen se ve sobre el separador de la cabecera, en cualquier página.
                 if let Some((level, fade)) =
-                    volume.filter(|_| bounds.2 >= (island::EXPANDED_COMPACT.0 - 0.5) * self.scale)
+                    volume.filter(|_| bounds.2 >= (island::width() - 0.5) * self.scale)
                 {
                     workspace::draw_volume(
                         &mut self.surface.pixmap,
@@ -2790,6 +2837,8 @@ impl App {
         // Solo se repinta si la letra se ve.
         let lyric_painting = lyric_painting && lyrics_area.is_some();
         let mut edge_ms = None;
+        // La píldora de la letra tapa lo que queda en el borde: ahí solo queda la zona del mouse.
+        let ghost = strip && self.projector.as_ref().is_some_and(Projector::covers);
         if let (true, Some(m)) = (strip, self.media.as_ref()) {
             let accent = m.cover.as_ref().map_or([255, 255, 255], |c| c.accent);
             let progress = m.timeline.map(|t| t.progress(m.playing));
@@ -2799,6 +2848,9 @@ impl App {
                 progress,
                 accent,
                 self.update.is_some(),
+                m.cover.as_ref().map(|c| c.image.as_ref()),
+                m.playing,
+                ghost,
             );
             // Se redibuja solo cuando la línea crece un píxel (en pausa, nunca).
             if let (true, Some(t)) = (m.playing, m.timeline) {
@@ -2814,9 +2866,12 @@ impl App {
                 None,
                 [128, 132, 142],
                 self.update.is_some(),
+                None,
+                false,
+                ghost,
             );
         }
-        if strip && self.battery_low {
+        if strip && self.battery_low && !ghost {
             island::draw_edge_battery_marker(&mut self.surface.pixmap, self.scale);
         }
         self.surface.copy_area(dirty);
@@ -2826,21 +2881,48 @@ impl App {
         let mut lyric_ms = None;
         let mut project_sung = None;
         let mut project_painting = false;
-        let should_project = !self.hidden_by_fullscreen()
-            && self.spring.value < 0.4
-            && self.settings.lyrics_projector
-            && playing;
+        // Solo con la isla escondida: la píldora va unida a lo que queda en el borde.
+        let should_project =
+            !self.hidden_by_fullscreen() && strip && self.settings.lyrics_projector && playing;
         let frame_ms = self.frame_ms();
+        let mut instrumental = None;
         let lyric = if should_project {
             self.media.as_ref().and_then(|m| {
                 let lines = self.lyrics.get(&lyrics::key(&m.title, &m.artist))?;
                 let t = m.timeline?;
                 let secs = t.current_position(true);
-                lyric_ms = lyrics::next_start(lines, secs)
-                    .map(|next| (((next - secs) * 1000.0) as u32).clamp(frame_ms, 5000));
+                let next = lyrics::next_start(lines, secs);
+                lyric_ms = next.map(|next| (((next - secs) * 1000.0) as u32).clamp(frame_ms, 5000));
                 let current = lyrics::index_at(lines, secs);
-                if let Some(i) = current {
-                    let (pos, len) = sung_now(&self.visualizer, lines, i, secs);
+                let sung = current.map(|i| sung_now(&self.visualizer, lines, i, secs));
+                // Sin voz: antes del primer verso, en un verso vacío o con el verso ya cantado.
+                let silent = match (current, sung) {
+                    (Some(i), Some((pos, len))) => lines[i].text.trim().is_empty() || pos >= len,
+                    _ => true,
+                };
+                let gap_start = current.map_or(0.0, |i| lines[i].start);
+                if let (true, Some(next)) = (silent, next) {
+                    let left = next - secs;
+                    if left <= UPCOMING_SECS && next - gap_start >= INSTRUMENTAL_SECS {
+                        // Ya casi: se ve el próximo verso, todavía sin cantar.
+                        project_sung = Some(0.0);
+                        return lines
+                            .get(lyrics::index_at(lines, next)?)
+                            .map(|v| v.text.as_str())
+                            .filter(|text| !text.trim().is_empty());
+                    }
+                    if next - gap_start >= INSTRUMENTAL_SECS {
+                        // La cuenta cambia cada segundo.
+                        let wake = ((left.fract() * 1000.0) as u32).clamp(frame_ms, 1000);
+                        lyric_ms = Some(lyric_ms.map_or(wake, |ms: u32| ms.min(wake)));
+                        instrumental = Some(projector::Content::Instrumental {
+                            seconds: left.ceil() as u32,
+                            elapsed: ((secs - gap_start) / (next - gap_start)).clamp(0.0, 1.0),
+                        });
+                        return None;
+                    }
+                }
+                if let Some((pos, len)) = sung {
                     project_sung = Some(pos);
                     project_painting = m.playing && pos < len;
                 }
@@ -2882,8 +2964,9 @@ impl App {
             .filter(|_| {
                 lyric.is_none()
                     && self.settings.timer_pill
+                    && instrumental.is_none()
                     && self.notice.is_none()
-                    && self.spring.value < 0.4
+                    && strip
                     && !self.hidden_by_fullscreen()
             })
             .map(|timer| {
@@ -2892,37 +2975,63 @@ impl App {
                 lyric_ms = Some(lyric_ms.map_or(wake, |ms: u32| ms.min(wake)));
                 timer.pill(now)
             });
-        let lyric = lyric.or(timer_text.as_deref());
+        // El verso, la cuenta de una parte sin voz o, sin ninguno, la del temporizador.
+        let content = match (lyric, instrumental, timer_text.as_deref()) {
+            (Some(text), _, _) => Some(projector::Content::Verse {
+                text,
+                sung: project_sung,
+            }),
+            (None, Some(pause), _) => Some(pause),
+            (None, None, Some(text)) => Some(projector::Content::Verse { text, sung: None }),
+            (None, None, None) => None,
+        };
         let mut projecting = false;
-        if lyric.is_some() && self.projector.is_none() {
+        if content.is_some() && self.projector.is_none() {
             self.projector = Projector::new(self.scale).ok();
         }
         let hide_projector = self.hidden_by_fullscreen();
         if let Some(projector) = self.projector.as_mut() {
-            let island_bottom = island::bottom(
-                self.surface.width as f32,
-                self.max_surface_height as f32,
-                self.scale,
-                self.spring.value,
-                self.presence.value,
-                shape,
-            );
-            // Oculta en el borde, el proyector queda bajo la línea de tiempo.
-            let bottom = island_bottom.max(4.0 * self.scale);
             let cx = self.pos.x + self.surface.width as i32 / 2;
-            let top = self.pos.y + (bottom - 2.0 * self.scale) as i32;
-            if hide_projector {
+            if hide_projector || (!strip && self.spring.target() > 0.0) {
+                // Al abrirse, la isla crece desde el borde: la píldora no queda encima.
                 projector.hide();
             } else {
-                projecting = projector.render(
-                    lyric,
-                    project_sung,
+                let media = self.media.as_ref();
+                projecting = projector.render(&projector::Frame {
+                    content,
                     cx,
-                    top,
-                    self.settings.translucent,
-                    self.settings.blur_radius,
-                );
+                    top: self.pos.y,
+                    translucent: self.settings.translucent,
+                    blur_radius: self.settings.blur_radius,
+                    cover: media
+                        .and_then(|m| m.cover.as_ref())
+                        .map(|c| c.image.as_ref()),
+                    accent: media
+                        .and_then(|m| m.cover.as_ref())
+                        .map_or([255, 255, 255], |c| c.accent),
+                    progress: media.and_then(|m| m.timeline.map(|t| t.progress(m.playing))),
+                    playing: media.is_some_and(|m| m.playing),
+                    near: self.lyric_near,
+                });
             }
+        }
+        // Mientras se ve la letra, se mira cada tanto dónde está el mouse; sin letra, nada.
+        let shown = self
+            .projector
+            .as_ref()
+            .is_some_and(|p| p.bottom().is_some());
+        if shown != self.near_timer {
+            unsafe {
+                if shown {
+                    SetTimer(Some(self.hwnd), NEAR_TIMER, NEAR_MS, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), NEAR_TIMER);
+                }
+            }
+            self.near_timer = shown;
+        }
+        if !shown {
+            self.lyric_near = false;
         }
         if !projecting
             && timer_text.is_none()
@@ -3363,12 +3472,16 @@ enum Deferred {
     None,
     Share(workspace::ShareAction),
     Update(Option<update::Update>),
-    IslandMenu,
+    /// El botón de la salida de audio: solo las salidas.
+    OutputMenu,
 }
 
-/// Clic derecho sobre la isla, o el botón de la salida de audio: el menú de la isla.
-fn show_island_menu(hwnd: HWND) {
+/// Clic derecho sobre la isla: el menú de la isla. El botón de la salida de audio
+/// (`outputs_only`) abre solo las salidas.
+fn show_island_menu(hwnd: HWND, outputs_only: bool) {
     let mut app_id = None;
+    let mut default_name = None;
+    let mut anchor = None;
     let mut is_centered = true;
     let mut pinned_expanded = false;
     let mut water = None;
@@ -3378,6 +3491,23 @@ fn show_island_menu(hwnd: HWND) {
         app.tray_menu_open = true;
         if (app.visible || app.edge_strip()) && app.notice.is_none() {
             app_id = app.media.as_ref().map(|m| m.app_id.clone());
+            default_name = app.audio_device.clone();
+            if outputs_only {
+                // Debajo del botón, alineado con su borde izquierdo.
+                let bounds = island::backdrop_geometry(
+                    app.surface.width as f32,
+                    app.max_surface_height as f32,
+                    app.scale,
+                    app.spring.value,
+                    app.presence.value,
+                    app.shape(),
+                );
+                let (x, y) = workspace::output_anchor(bounds, app.scale, &app.layout());
+                anchor = Some(POINT {
+                    x: app.pos.x + x.round() as i32,
+                    y: app.pos.y + y.round() as i32,
+                });
+            }
             is_centered = app.settings.offset_x == 0;
             pinned_expanded = app.settings.pinned_expanded;
         }
@@ -3390,9 +3520,12 @@ fn show_island_menu(hwnd: HWND) {
     open_island_menu(
         hwnd,
         app_id.as_deref(),
+        default_name.as_deref(),
         is_centered,
         pinned_expanded,
         water.as_deref(),
+        outputs_only,
+        anchor,
     );
     with_app(|app| {
         app.tray_menu_open = false;
@@ -3408,13 +3541,19 @@ fn show_island_menu(hwnd: HWND) {
 
 /// Menú contextual sobre la isla: opciones de salida de audio y centrar en la pantalla.
 /// Va fuera de `with_app`: el menú corre su propio bucle de mensajes.
+#[allow(clippy::too_many_arguments)]
 fn open_island_menu(
     hwnd: HWND,
     app_id: Option<&str>,
+    default_name: Option<&str>,
     is_centered: bool,
     pinned_expanded: bool,
     water: Option<&str>,
+    outputs_only: bool,
+    anchor: Option<POINT>,
 ) {
+    // Las salidas se consultan solo para su menú: el clic derecho ya no las muestra.
+    let app_id = app_id.filter(|_| outputs_only);
     let (label, pids, outputs, unavailable) = if let Some(app_id) = app_id {
         let label = audio::app_label(app_id);
         let pids = audio::app_pids(app_id);
@@ -3442,15 +3581,18 @@ fn open_island_menu(
     } else {
         None
     };
-    let Some(choice) = tray::show_island_menu(
-        label.as_deref(),
-        &outputs,
-        current.as_deref(),
+    let Some(choice) = tray::show_island_menu(tray::IslandMenu {
+        app: label.as_deref(),
+        outputs: &outputs,
+        current: current.as_deref(),
         unavailable,
+        default_name,
         is_centered,
         pinned_expanded,
         water,
-    ) else {
+        outputs_only,
+        anchor,
+    }) else {
         return;
     };
     match choice {
@@ -3615,6 +3757,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
+            // Sobre un botón, el segundo clic es otro clic: abrir y cerrar seguido un menú, o
+            // pasar dos canciones. Solo el doble clic sobre el fondo centra la isla.
+            let (x, y) = mouse_pos(lparam);
+            let mut on_control = false;
+            with_app(|app| on_control = app.hit_at(x, y).is_some());
+            if on_control {
+                return wndproc(hwnd, WM_LBUTTONDOWN, wparam, lparam);
+            }
             with_app(|app| {
                 app.centering_double_click = true;
                 // La isla puede alejarse del puntero al centrarse; recibe igualmente el UP.
@@ -3715,14 +3865,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             match deferred {
                 Deferred::Share(action) => share_ui::perform(hwnd, action),
                 Deferred::Update(pending) => apply_update(pending.as_ref()),
-                Deferred::IslandMenu => show_island_menu(hwnd),
+                Deferred::OutputMenu => show_island_menu(hwnd, true),
                 Deferred::None => {}
             }
             LRESULT(0)
         }
         // Clic derecho sobre la isla: opciones de salida de audio y centrar en pantalla.
         WM_RBUTTONUP => {
-            show_island_menu(hwnd);
+            show_island_menu(hwnd, false);
             LRESULT(0)
         }
         WM_ANIM_TICK => {
@@ -3775,6 +3925,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_TIMER if wparam.0 == COUNTDOWN_TIMER => {
             with_app(|app| app.timer_done());
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == NEAR_TIMER => {
+            with_app(|app| app.check_lyric_near());
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == WATER_TIMER => {
@@ -4181,6 +4335,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     Command::BlurRadius(radius) => {
                         settings.blur_radius = radius;
                         with_app(|app| app.preview_blur_radius(radius));
+                        true
+                    }
+                    Command::IslandStyle(style) => {
+                        settings.island_style = style;
+                        settings.save();
+                        with_app(|app| app.apply_settings(settings.clone()));
                         true
                     }
                     Command::IslandColor(color) => {
@@ -5143,91 +5303,8 @@ mod tests {
                 timer: true,
             },
         ];
-        for case in cases {
-            let mut surface = Surface::new(w, h).unwrap();
-            surface.clear(surface.full());
-            let shape = island::Shape {
-                lyrics: if case.lyrics { 1.0 } else { 0.0 },
-                empty_music: case.page == workspace::Page::Music && !case.media,
-                share: case.page == workspace::Page::Share,
-                timer: case.page == workspace::Page::Timer,
-                ..Default::default()
-            };
-            let indicators = island::Indicators {
-                battery: true,
-                ..Default::default()
-            };
-            let mut areas = island::draw(
-                &mut surface.pixmap,
-                scale,
-                1.0,
-                1.0,
-                shape,
-                case.media.then(|| player(true)),
-                indicators,
-                None,
-                None,
-                None,
-                0.0,
-                case.media.then(|| island::TimeInfo {
-                    current: "1:24".into(),
-                    remaining: "-2:01".into(),
-                }),
-                case.lyrics.then(|| island::LyricsInfo {
-                    lines: vec![
-                        (-1, "Verso anterior de la canción".into()),
-                        (0, "El verso que se canta ahora".into()),
-                        (1, "Y el verso que viene después".into()),
-                    ],
-                    shift: 0.0,
-                    sung: Some(12.0),
-                    status: None,
-                }),
-                false,
-                color,
-                case.page,
-            )
-            .unwrap();
-            let bounds = island::backdrop_geometry(w as f32, h as f32, scale, 1.0, 1.0, shape);
-            let view = workspace::View {
-                layout: workspace::Layout {
-                    page: case.page,
-                    empty_music: !case.media,
-                    indicators_w: island::indicators_width(indicators),
-                    output: case.media,
-                    sending: case.share.sending,
-                    failed: case.share.failed.is_some(),
-                    dragging: case.share.drag.is_some(),
-                    timer_running: case.timer,
-                },
-                output: "Audífonos (WH-1000XM4)",
-                share: case.share,
-                timer: case.timer.then(|| workspace::TimerView {
-                    clock: "12:34".into(),
-                    caption: "Temporizador".into(),
-                }),
-                water: "750 de 2000 ml".into(),
-                custom_minutes: 20,
-            };
-            let labels =
-                workspace::draw(&mut surface.pixmap, bounds, scale, 1.0, None, &view, color);
-            areas.labels.extend(labels);
-            surface.copy_to_dib();
-            text.draw(
-                surface.dib(),
-                w,
-                h,
-                (0, 0, w, h),
-                &areas,
-                if case.media {
-                    "Título de la canción"
-                } else {
-                    ""
-                },
-                if case.media { "Artista · Álbum" } else { "" },
-                0.0,
-            );
-            // BMP de 32 bits, de abajo hacia arriba, sobre un fondo gris de escritorio.
+        // BMP de 32 bits, de abajo hacia arriba, sobre un fondo gris de escritorio.
+        let save = |surface: &mut Surface, name: &str| {
             let mut file = Vec::new();
             let size = 54 + w * h * 4;
             file.extend(b"BM");
@@ -5250,8 +5327,116 @@ mod tests {
                     file.push(255);
                 }
             }
-            std::fs::write(dir.join(format!("{}.bmp", case.name)), file).unwrap();
+            std::fs::write(dir.join(format!("{name}.bmp")), file).unwrap();
+        };
+        for style in crate::settings::IslandStyle::ALL {
+            island::set_style(style);
+            let prefix = style.name().to_lowercase();
+            for case in &cases {
+                let mut surface = Surface::new(w, h).unwrap();
+                surface.clear(surface.full());
+                let shape = island::Shape {
+                    lyrics: if case.lyrics { 1.0 } else { 0.0 },
+                    empty_music: case.page == workspace::Page::Music && !case.media,
+                    share: case.page == workspace::Page::Share,
+                    timer: case.page == workspace::Page::Timer,
+                    ..Default::default()
+                };
+                let indicators = island::Indicators {
+                    battery: true,
+                    ..Default::default()
+                };
+                let mut areas = island::draw(
+                    &mut surface.pixmap,
+                    scale,
+                    1.0,
+                    1.0,
+                    shape,
+                    case.media.then(|| player(true)),
+                    indicators,
+                    None,
+                    None,
+                    None,
+                    0.0,
+                    case.media.then(|| island::TimeInfo {
+                        current: "1:24".into(),
+                        remaining: "-2:01".into(),
+                    }),
+                    case.lyrics.then(|| island::LyricsInfo {
+                        lines: vec![
+                            (-1, "Verso anterior de la canción".into()),
+                            (0, "El verso que se canta ahora".into()),
+                            (1, "Y el verso que viene después".into()),
+                        ],
+                        shift: 0.0,
+                        sung: Some(12.0),
+                        status: None,
+                    }),
+                    false,
+                    color,
+                    case.page,
+                )
+                .unwrap();
+                let bounds = island::backdrop_geometry(w as f32, h as f32, scale, 1.0, 1.0, shape);
+                let view = workspace::View {
+                    layout: workspace::Layout {
+                        page: case.page,
+                        empty_music: !case.media,
+                        indicators_w: island::indicators_width(indicators),
+                        output: case.media,
+                        sending: case.share.sending,
+                        failed: case.share.failed.is_some(),
+                        dragging: case.share.drag.is_some(),
+                        timer_running: case.timer,
+                    },
+                    output: "Audífonos (WH-1000XM4)",
+                    share: case.share,
+                    timer: case.timer.then(|| workspace::TimerView {
+                        clock: "12:34".into(),
+                        caption: "Temporizador".into(),
+                    }),
+                    water: "750 de 2000 ml".into(),
+                    custom_minutes: 20,
+                };
+                let labels =
+                    workspace::draw(&mut surface.pixmap, bounds, scale, 1.0, None, &view, color);
+                areas.labels.extend(labels);
+                surface.copy_to_dib();
+                text.draw(
+                    surface.dib(),
+                    w,
+                    h,
+                    (0, 0, w, h),
+                    &areas,
+                    if case.media {
+                        "Título de la canción"
+                    } else {
+                        ""
+                    },
+                    if case.media { "Artista · Álbum" } else { "" },
+                    0.0,
+                );
+                save(&mut surface, &format!("{prefix}-{}", case.name));
+            }
+            // En reposo, con una carátula lisa del color de las barras.
+            let mut cover = tiny_skia::Pixmap::new(64, 64).unwrap();
+            cover.fill(tiny_skia::Color::from_rgba8(217, 130, 91, 255));
+            let mut surface = Surface::new(w, h).unwrap();
+            surface.clear(surface.full());
+            island::draw_edge_strip(
+                &mut surface.pixmap,
+                scale,
+                Some(0.41),
+                [240, 160, 112],
+                false,
+                Some(&cover),
+                true,
+                false,
+            );
+            surface.copy_to_dib();
+            save(&mut surface, &format!("{prefix}-reposo"));
         }
+        island::set_style(crate::settings::IslandStyle::Card);
     }
 
     /// Mide un cuadro completo de la isla expandida con letra: fondo, textos y versos
