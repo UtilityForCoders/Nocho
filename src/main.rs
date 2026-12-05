@@ -3757,6 +3757,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
+            // Sobre un botón, el segundo clic es otro clic: abrir y cerrar seguido un menú, o
+            // pasar dos canciones. Solo el doble clic sobre el fondo centra la isla.
+            let (x, y) = mouse_pos(lparam);
+            let mut on_control = false;
+            with_app(|app| on_control = app.hit_at(x, y).is_some());
+            if on_control {
+                return wndproc(hwnd, WM_LBUTTONDOWN, wparam, lparam);
+            }
             with_app(|app| {
                 app.centering_double_click = true;
                 // La isla puede alejarse del puntero al centrarse; recibe igualmente el UP.
