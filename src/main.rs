@@ -123,6 +123,14 @@ const BATTERY_HOVER_TIMER: usize = 10;
 const BATTERY_HOVER_MS: u32 = 450;
 /// Recordatorio de tomar agua, cada tantos minutos como diga el ajuste.
 const WATER_TIMER: usize = 11;
+/// Mientras se ve la letra con la isla escondida, mira cada tanto si el mouse se acerca a ella
+/// (la letra deja pasar el mouse, así que no recibe sus mensajes).
+const NEAR_TIMER: usize = 12;
+const NEAR_MS: u32 = 120;
+/// Una pausa entre versos más larga que esto muestra la cuenta hasta el próximo.
+const INSTRUMENTAL_SECS: f32 = 6.0;
+/// Tanto antes de que empiece, la pausa deja ver el próximo verso, sin cantar todavía.
+const UPCOMING_SECS: f32 = 2.0;
 
 /// Resorte de la expansión (rigidez, amortiguación): rápido, con un pequeño rebote.
 const EXPAND_SPRING: (f32, f32) = (260.0, 22.0);
@@ -616,6 +624,10 @@ struct App {
     audio_notice_pending: Option<PendingAudioNotice>,
     share_notice_pending: Option<(String, String)>,
     tray_menu_open: bool,
+    /// El mouse está cerca de la píldora de la letra: se aclara para dejar ver lo de abajo.
+    lyric_near: bool,
+    /// Corre `NEAR_TIMER`, que mira dónde está el mouse mientras se ve la letra.
+    near_timer: bool,
     /// Nombre de la salida de audio actual, para avisar solo cuando de verdad cambia.
     audio_device: Option<String>,
     /// Cuenta en marcha: temporizador, cronómetro o fase del Pomodoro.
@@ -721,6 +733,8 @@ impl App {
             audio_notice_pending: None,
             share_notice_pending: None,
             tray_menu_open: false,
+            lyric_near: false,
+            near_timer: false,
             audio_device: None,
             timer: None,
             water: water::Water::load(),
@@ -1587,6 +1601,22 @@ impl App {
         self.start_animation();
         self.update_visibility();
         self.redraw();
+    }
+
+    /// El mouse se acercó a la letra o se alejó de ella: se aclara o vuelve a verse.
+    fn check_lyric_near(&mut self) {
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_err() {
+            return;
+        }
+        let near = self
+            .projector
+            .as_ref()
+            .is_some_and(|p| p.is_near(point.x, point.y));
+        if near != self.lyric_near {
+            self.lyric_near = near;
+            self.redraw();
+        }
     }
 
     /// Previsualiza la intensidad sin cambiar la decisión de activar el desenfoque.
@@ -2798,6 +2828,8 @@ impl App {
         // Solo se repinta si la letra se ve.
         let lyric_painting = lyric_painting && lyrics_area.is_some();
         let mut edge_ms = None;
+        // La píldora de la letra tapa lo que queda en el borde: ahí solo queda la zona del mouse.
+        let ghost = strip && self.projector.as_ref().is_some_and(Projector::covers);
         if let (true, Some(m)) = (strip, self.media.as_ref()) {
             let accent = m.cover.as_ref().map_or([255, 255, 255], |c| c.accent);
             let progress = m.timeline.map(|t| t.progress(m.playing));
@@ -2809,6 +2841,7 @@ impl App {
                 self.update.is_some(),
                 m.cover.as_ref().map(|c| c.image.as_ref()),
                 m.playing,
+                ghost,
             );
             // Se redibuja solo cuando la línea crece un píxel (en pausa, nunca).
             if let (true, Some(t)) = (m.playing, m.timeline) {
@@ -2826,9 +2859,10 @@ impl App {
                 self.update.is_some(),
                 None,
                 false,
+                ghost,
             );
         }
-        if strip && self.battery_low {
+        if strip && self.battery_low && !ghost {
             island::draw_edge_battery_marker(&mut self.surface.pixmap, self.scale);
         }
         self.surface.copy_area(dirty);
@@ -2838,21 +2872,48 @@ impl App {
         let mut lyric_ms = None;
         let mut project_sung = None;
         let mut project_painting = false;
-        let should_project = !self.hidden_by_fullscreen()
-            && self.spring.value < 0.4
-            && self.settings.lyrics_projector
-            && playing;
+        // Solo con la isla escondida: la píldora va unida a lo que queda en el borde.
+        let should_project =
+            !self.hidden_by_fullscreen() && strip && self.settings.lyrics_projector && playing;
         let frame_ms = self.frame_ms();
+        let mut instrumental = None;
         let lyric = if should_project {
             self.media.as_ref().and_then(|m| {
                 let lines = self.lyrics.get(&lyrics::key(&m.title, &m.artist))?;
                 let t = m.timeline?;
                 let secs = t.current_position(true);
-                lyric_ms = lyrics::next_start(lines, secs)
-                    .map(|next| (((next - secs) * 1000.0) as u32).clamp(frame_ms, 5000));
+                let next = lyrics::next_start(lines, secs);
+                lyric_ms = next.map(|next| (((next - secs) * 1000.0) as u32).clamp(frame_ms, 5000));
                 let current = lyrics::index_at(lines, secs);
-                if let Some(i) = current {
-                    let (pos, len) = sung_now(&self.visualizer, lines, i, secs);
+                let sung = current.map(|i| sung_now(&self.visualizer, lines, i, secs));
+                // Sin voz: antes del primer verso, en un verso vacío o con el verso ya cantado.
+                let silent = match (current, sung) {
+                    (Some(i), Some((pos, len))) => lines[i].text.trim().is_empty() || pos >= len,
+                    _ => true,
+                };
+                let gap_start = current.map_or(0.0, |i| lines[i].start);
+                if let (true, Some(next)) = (silent, next) {
+                    let left = next - secs;
+                    if left <= UPCOMING_SECS && next - gap_start >= INSTRUMENTAL_SECS {
+                        // Ya casi: se ve el próximo verso, todavía sin cantar.
+                        project_sung = Some(0.0);
+                        return lines
+                            .get(lyrics::index_at(lines, next)?)
+                            .map(|v| v.text.as_str())
+                            .filter(|text| !text.trim().is_empty());
+                    }
+                    if next - gap_start >= INSTRUMENTAL_SECS {
+                        // La cuenta cambia cada segundo.
+                        let wake = ((left.fract() * 1000.0) as u32).clamp(frame_ms, 1000);
+                        lyric_ms = Some(lyric_ms.map_or(wake, |ms: u32| ms.min(wake)));
+                        instrumental = Some(projector::Content::Instrumental {
+                            seconds: left.ceil() as u32,
+                            elapsed: ((secs - gap_start) / (next - gap_start)).clamp(0.0, 1.0),
+                        });
+                        return None;
+                    }
+                }
+                if let Some((pos, len)) = sung {
                     project_sung = Some(pos);
                     project_painting = m.playing && pos < len;
                 }
@@ -2894,8 +2955,9 @@ impl App {
             .filter(|_| {
                 lyric.is_none()
                     && self.settings.timer_pill
+                    && instrumental.is_none()
                     && self.notice.is_none()
-                    && self.spring.value < 0.4
+                    && strip
                     && !self.hidden_by_fullscreen()
             })
             .map(|timer| {
@@ -2904,37 +2966,63 @@ impl App {
                 lyric_ms = Some(lyric_ms.map_or(wake, |ms: u32| ms.min(wake)));
                 timer.pill(now)
             });
-        let lyric = lyric.or(timer_text.as_deref());
+        // El verso, la cuenta de una parte sin voz o, sin ninguno, la del temporizador.
+        let content = match (lyric, instrumental, timer_text.as_deref()) {
+            (Some(text), _, _) => Some(projector::Content::Verse {
+                text,
+                sung: project_sung,
+            }),
+            (None, Some(pause), _) => Some(pause),
+            (None, None, Some(text)) => Some(projector::Content::Verse { text, sung: None }),
+            (None, None, None) => None,
+        };
         let mut projecting = false;
-        if lyric.is_some() && self.projector.is_none() {
+        if content.is_some() && self.projector.is_none() {
             self.projector = Projector::new(self.scale).ok();
         }
         let hide_projector = self.hidden_by_fullscreen();
         if let Some(projector) = self.projector.as_mut() {
-            let island_bottom = island::bottom(
-                self.surface.width as f32,
-                self.max_surface_height as f32,
-                self.scale,
-                self.spring.value,
-                self.presence.value,
-                shape,
-            );
-            // Oculta en el borde, el proyector queda bajo la línea de tiempo.
-            let bottom = island_bottom.max(island::edge_strip_bottom(self.scale));
             let cx = self.pos.x + self.surface.width as i32 / 2;
-            let top = self.pos.y + (bottom - 2.0 * self.scale) as i32;
-            if hide_projector {
+            if hide_projector || (!strip && self.spring.target() > 0.0) {
+                // Al abrirse, la isla crece desde el borde: la píldora no queda encima.
                 projector.hide();
             } else {
-                projecting = projector.render(
-                    lyric,
-                    project_sung,
+                let media = self.media.as_ref();
+                projecting = projector.render(&projector::Frame {
+                    content,
                     cx,
-                    top,
-                    self.settings.translucent,
-                    self.settings.blur_radius,
-                );
+                    top: self.pos.y,
+                    translucent: self.settings.translucent,
+                    blur_radius: self.settings.blur_radius,
+                    cover: media
+                        .and_then(|m| m.cover.as_ref())
+                        .map(|c| c.image.as_ref()),
+                    accent: media
+                        .and_then(|m| m.cover.as_ref())
+                        .map_or([255, 255, 255], |c| c.accent),
+                    progress: media.and_then(|m| m.timeline.map(|t| t.progress(m.playing))),
+                    playing: media.is_some_and(|m| m.playing),
+                    near: self.lyric_near,
+                });
             }
+        }
+        // Mientras se ve la letra, se mira cada tanto dónde está el mouse; sin letra, nada.
+        let shown = self
+            .projector
+            .as_ref()
+            .is_some_and(|p| p.bottom().is_some());
+        if shown != self.near_timer {
+            unsafe {
+                if shown {
+                    SetTimer(Some(self.hwnd), NEAR_TIMER, NEAR_MS, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), NEAR_TIMER);
+                }
+            }
+            self.near_timer = shown;
+        }
+        if !shown {
+            self.lyric_near = false;
         }
         if !projecting
             && timer_text.is_none()
@@ -3787,6 +3875,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_TIMER if wparam.0 == COUNTDOWN_TIMER => {
             with_app(|app| app.timer_done());
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == NEAR_TIMER => {
+            with_app(|app| app.check_lyric_near());
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == WATER_TIMER => {
@@ -5289,6 +5381,7 @@ mod tests {
                 false,
                 Some(&cover),
                 true,
+                false,
             );
             surface.copy_to_dib();
             save(&mut surface, &format!("{prefix}-reposo"));

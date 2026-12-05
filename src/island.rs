@@ -43,9 +43,9 @@ pub fn style() -> IslandStyle {
 const NOTCH_REST: (f32, f32, f32) = (150.0, 26.0, 12.0);
 const BUBBLE_REST: (f32, f32, f32) = (150.0, 28.0, 14.0);
 /// Separación de la burbuja en reposo respecto del borde superior.
-const BUBBLE_REST_GAP: f32 = 6.0;
+pub(crate) const BUBBLE_REST_GAP: f32 = 6.0;
 /// Radio de las "orejas" del notch: la curva cóncava que lo funde con el borde de la pantalla.
-const NOTCH_EAR: (f32, f32) = (8.0, 14.0);
+pub(crate) const NOTCH_EAR: (f32, f32) = (8.0, 14.0);
 
 /// Forma de reposo del diseño actual: (ancho, alto, radio).
 fn resting() -> (f32, f32, f32) {
@@ -171,18 +171,6 @@ pub fn edge_strip_width(scale: f32) -> f32 {
     resting().0 * scale
 }
 
-/// Borde inferior, en píxeles físicos, de lo que queda en reposo: el proyector de la letra va
-/// debajo.
-pub fn edge_strip_bottom(scale: f32) -> f32 {
-    match style() {
-        IslandStyle::Card => 4.0 * scale,
-        _ => {
-            let (rest_gap, _) = gaps();
-            (rest_gap + resting().1 + 2.0) * scale
-        }
-    }
-}
-
 /// Rectángulo de la píldora de reposo (x, y, ancho, alto, radio), en píxeles físicos.
 fn rest_pill(max_w: f32, scale: f32) -> (f32, f32, f32, f32, f32) {
     let (w, h, r) = resting();
@@ -195,6 +183,9 @@ fn rest_pill(max_w: f32, scale: f32) -> (f32, f32, f32, f32, f32) {
 /// `progress`: avance si la app lo informa; `update`: marca una versión nueva con un segmento azul.
 /// En el notch y la burbuja es una píldora negra con la carátula, el avance y las barras
 /// (quietas: en reposo no se anima nada, para no gastar).
+/// `ghost`: la píldora de la letra la tapa; se dibuja casi transparente, solo para que siga
+/// recibiendo el mouse (la letra deja pasar los clics).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_edge_strip(
     pixmap: &mut Pixmap,
     scale: f32,
@@ -203,7 +194,21 @@ pub fn draw_edge_strip(
     update: bool,
     cover: Option<&Pixmap>,
     playing: bool,
+    ghost: bool,
 ) {
+    if ghost {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(0, 0, 0, 1);
+        let (x, y, w, h, r) = if style() == IslandStyle::Card {
+            let w = edge_strip_width(scale);
+            let h = (EDGE_STRIP_H * scale).round().max(2.0);
+            ((pixmap.width() as f32 - w) / 2.0, 0.0, w, h, h / 2.0)
+        } else {
+            rest_pill(pixmap.width() as f32, scale)
+        };
+        fill_rounded_rect(pixmap, &paint, x, y, w, h, r);
+        return;
+    }
     if style() != IslandStyle::Card {
         draw_rest_pill(pixmap, scale, progress, accent, update, cover, playing);
         return;
@@ -301,17 +306,11 @@ fn draw_rest_pill(
         left += side + 8.0 * s;
     }
     // Barras quietas a la derecha, con el color de la carátula si suena.
-    let (bar_w, gap) = (2.5 * s, 2.0 * s);
-    let bars_w = 3.0 * bar_w + 2.0 * gap;
+    let bars_w = STATIC_BARS_W * s;
     let bars_x = x + w - 2.0 * pad - bars_w;
     let [ar, ag, ab] = accent;
     if progress.is_some() || cover.is_some() {
-        paint.set_color_rgba8(ar, ag, ab, if playing { 255 } else { 110 });
-        for (i, level) in [0.5f32, 1.0, 0.7].into_iter().enumerate() {
-            let bh = if playing { 11.0 * s * level } else { 3.0 * s };
-            let bx = bars_x + i as f32 * (bar_w + gap);
-            fill_rounded_rect(pixmap, &paint, bx, cy - bh / 2.0, bar_w, bh, bar_w / 2.0);
-        }
+        draw_static_bars(pixmap, bars_x, cy, s, accent, playing);
     }
     // Avance entre la carátula y las barras.
     let right = bars_x - 8.0 * s;
@@ -362,9 +361,36 @@ fn draw_rest_pill(
     }
 }
 
+/// Ancho lógico de las tres barras quietas de la píldora de reposo.
+pub(crate) const STATIC_BARS_W: f32 = 3.0 * 2.5 + 2.0 * 2.0;
+
+/// Tres barras quietas (no se animan en reposo), con su borde izquierdo en `x`; en pausa, bajas
+/// y tenues.
+pub(crate) fn draw_static_bars(
+    pixmap: &mut Pixmap,
+    x: f32,
+    cy: f32,
+    s: f32,
+    accent: [u8; 3],
+    playing: bool,
+) {
+    let (bar_w, gap) = (2.5 * s, 2.0 * s);
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
+    let [r, g, b] = accent;
+    paint.set_color_rgba8(r, g, b, if playing { 255 } else { 110 });
+    for (i, level) in [0.5f32, 1.0, 0.7].into_iter().enumerate() {
+        let bh = if playing { 11.0 * s * level } else { 3.0 * s };
+        let bx = x + i as f32 * (bar_w + gap);
+        fill_rounded_rect(pixmap, &paint, bx, cy - bh / 2.0, bar_w, bh, bar_w / 2.0);
+    }
+}
+
 /// Contorno del notch: arriba recto y pegado al borde, con curvas cóncavas (`ear`) que lo
 /// funden con él hacia afuera; abajo, esquinas redondeadas de radio `r`.
-fn notch_path(x: f32, y: f32, w: f32, h: f32, r: f32, ear: f32) -> Option<Path> {
+pub(crate) fn notch_path(x: f32, y: f32, w: f32, h: f32, r: f32, ear: f32) -> Option<Path> {
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
@@ -1881,7 +1907,7 @@ fn draw_progress(
 }
 
 /// Carátula con esquinas redondeadas; sin imagen, un marcador gris.
-fn draw_cover(
+pub(crate) fn draw_cover(
     pixmap: &mut Pixmap,
     cover: Option<&Pixmap>,
     x: f32,
@@ -2163,7 +2189,7 @@ fn mode_alpha(active: bool, alpha: f32) -> u8 {
     (alpha * if active { 255.0 } else { 115.0 }) as u8
 }
 
-fn fill_circle(pixmap: &mut Pixmap, paint: &Paint, cx: f32, cy: f32, r: f32) {
+pub(crate) fn fill_circle(pixmap: &mut Pixmap, paint: &Paint, cx: f32, cy: f32, r: f32) {
     if let Some(circle) = PathBuilder::from_circle(cx, cy, r) {
         pixmap.fill_path(
             &circle,
