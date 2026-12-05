@@ -68,6 +68,15 @@ pub enum Item {
         label: String,
         checked: bool,
     },
+    /// Opción con ícono a la izquierda (los menús de la isla). `radio`: se elige una entre
+    /// varias, y la marcada queda resaltada; si no, es un interruptor y solo lleva la marca.
+    Choice {
+        id: usize,
+        label: String,
+        icon: crate::island::NoticeIcon,
+        checked: bool,
+        radio: bool,
+    },
     /// Texto gris que no se elige (un título o una explicación).
     Label(String),
     Separator,
@@ -96,6 +105,10 @@ pub enum Item {
 // Medidas en píxeles lógicos.
 const PAD: f32 = 6.0;
 const ROW_H: f32 = 30.0;
+/// Fila con ícono de los menús de la isla.
+const CHOICE_H: f32 = 34.0;
+/// Espacio que ocupa el ícono a la izquierda del texto.
+const CHOICE_ICON_SPACE: f32 = 28.0;
 const LABEL_H: f32 = 26.0;
 const SLIDER_H: f32 = 56.0;
 const SEPARATOR_H: f32 = 9.0;
@@ -126,6 +139,19 @@ static MENU_MOUSE_HOOK: AtomicBool = AtomicBool::new(false);
 static SLIDER_HWND: AtomicIsize = AtomicIsize::new(0);
 static MENU_KEYBOARD: AtomicIsize = AtomicIsize::new(0);
 static PANELS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// Cuándo se cerró el menú por un clic afuera: si ese clic fue sobre el botón que lo abre, al
+/// soltarlo no debe volver a abrirlo.
+static CLOSED_BY_CLICK: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// El menú se acaba de cerrar con un clic afuera (hace menos de `within`). Lo consume: el
+/// clic siguiente ya abre normalmente.
+pub fn closed_by_click(within: std::time::Duration) -> bool {
+    CLOSED_BY_CLICK
+        .lock()
+        .ok()
+        .and_then(|mut at| at.take())
+        .is_some_and(|at| at.elapsed() <= within)
+}
 
 /// Acción que debe tomar el menú tras pulsar una opción.
 pub enum MenuAction {
@@ -162,6 +188,35 @@ pub fn show(items: Vec<Item>) -> Option<usize> {
     chosen
 }
 
+/// Como `show`, con el estilo de la isla (negro, como ella) y abierto en `anchor` (píxeles de
+/// pantalla; `None` = junto al cursor): debajo del botón que lo abrió.
+pub fn show_island(items: Vec<Item>, anchor: Option<POINT>) -> Option<usize> {
+    let mut chosen = None;
+    let mut on_action = |id| {
+        chosen = Some(id);
+        MenuAction::Close
+    };
+    show_with_handler_at(
+        items,
+        &mut on_action,
+        false,
+        Placement {
+            anchor,
+            island: true,
+        },
+    );
+    chosen
+}
+
+/// Dónde y con qué estilo se abre el menú.
+#[derive(Clone, Copy, Default)]
+struct Placement {
+    /// Punto de pantalla donde se abre; `None` = el cursor.
+    anchor: Option<POINT>,
+    /// Estilo de la isla: fondo negro como ella.
+    island: bool,
+}
+
 /// Cierra el menú abierto, si existe. Se usa para paneles informativos ligados al hover.
 pub fn dismiss() {
     let hwnd = HWND(MENU_HWND.load(Ordering::SeqCst) as _);
@@ -188,7 +243,14 @@ where
     show_with_handler(items, &mut on_action, true);
 }
 
-fn show_with_handler<F>(items: Vec<Item>, mut on_action: F, from_tray: bool)
+fn show_with_handler<F>(items: Vec<Item>, on_action: F, from_tray: bool)
+where
+    F: FnMut(usize) -> MenuAction,
+{
+    show_with_handler_at(items, on_action, from_tray, Placement::default());
+}
+
+fn show_with_handler_at<F>(items: Vec<Item>, mut on_action: F, from_tray: bool, place: Placement)
 where
     F: FnMut(usize) -> MenuAction,
 {
@@ -208,7 +270,7 @@ where
         }
     }
     let _guard = Reset;
-    let _ = run(items, from_tray, true);
+    let _ = run(items, from_tray, true, place);
 }
 
 /// Opción ya maquetada.
@@ -224,6 +286,13 @@ enum Entry {
         id: usize,
         text: usize,
         checked: bool,
+    },
+    Choice {
+        id: usize,
+        text: usize,
+        icon: crate::island::NoticeIcon,
+        checked: bool,
+        radio: bool,
     },
     Label {
         text: usize,
@@ -259,6 +328,12 @@ enum RowKind {
         id: usize,
         checked: bool,
     },
+    Choice {
+        id: usize,
+        icon: crate::island::NoticeIcon,
+        checked: bool,
+        radio: bool,
+    },
     Label,
     DeviceStatus {
         status: usize,
@@ -277,7 +352,10 @@ impl RowKind {
     fn selectable(self) -> bool {
         matches!(
             self,
-            RowKind::Action { .. } | RowKind::Group { .. } | RowKind::Slider { .. }
+            RowKind::Action { .. }
+                | RowKind::Choice { .. }
+                | RowKind::Group { .. }
+                | RowKind::Slider { .. }
         )
     }
 }
@@ -325,6 +403,8 @@ struct State {
     dwrite: IDWriteFactory,
     font: IDWriteTextFormat,
     label_font: IDWriteTextFormat,
+    /// Estilo de la isla: fondo negro como ella.
+    island: bool,
 }
 
 impl State {
@@ -674,6 +754,7 @@ fn open_submenu(st: &mut State, index: usize, keyboard: bool) {
         dwrite: st.dwrite.clone(),
         font: st.font.clone(),
         label_font: st.label_font.clone(),
+        island: st.island,
     });
     relayout(&mut child);
     if keyboard {
@@ -689,6 +770,58 @@ fn open_submenu(st: &mut State, index: usize, keyboard: bool) {
     st.child_menu = Some(child);
     relayout(st);
     render(st);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Si tiene una ruta, el próximo menú se dibuja, se guarda ahí como BMP y se cierra.
+    static CAPTURE: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Dibuja el menú con el estilo de la isla, lo guarda como BMP en `path` (sobre un fondo gris
+/// de escritorio) y lo cierra sin mostrarlo: sirve para revisar el diseño a ojo.
+#[cfg(test)]
+pub fn capture_island(items: Vec<Item>, path: &std::path::Path) {
+    CAPTURE.with(|c| *c.borrow_mut() = Some(path.to_path_buf()));
+    let _ = run(
+        items,
+        false,
+        false,
+        Placement {
+            anchor: Some(POINT {
+                x: -32000,
+                y: -32000,
+            }),
+            island: true,
+        },
+    );
+}
+
+#[cfg(test)]
+fn save_capture(st: &mut State, path: &std::path::Path) {
+    let (w, h) = (st.surface.width, st.surface.height);
+    let dib = st.surface.dib().to_vec();
+    let mut file = Vec::new();
+    file.extend(b"BM");
+    file.extend((54 + w * h * 4).to_le_bytes());
+    file.extend([0u8; 4]);
+    file.extend(54u32.to_le_bytes());
+    file.extend(40u32.to_le_bytes());
+    file.extend((w as i32).to_le_bytes());
+    file.extend((h as i32).to_le_bytes());
+    file.extend(1u16.to_le_bytes());
+    file.extend(32u16.to_le_bytes());
+    file.extend([0u8; 24]);
+    for y in (0..h as usize).rev() {
+        for px in dib[y * w as usize * 4..(y + 1) * w as usize * 4].chunks(4) {
+            let a = px[3] as u32;
+            for &c in &px[..3] {
+                file.push((c as u32 + 60 * (255 - a) / 255) as u8);
+            }
+            file.push(255);
+        }
+    }
+    std::fs::write(path, file).unwrap();
 }
 
 thread_local! {
@@ -735,10 +868,18 @@ pub fn replace_group(label: &str, items: Vec<Item>) {
     });
 }
 
-fn run(items: Vec<Item>, from_tray: bool, listen_to_keyboard: bool) -> Result<Option<usize>> {
+fn run(
+    items: Vec<Item>,
+    from_tray: bool,
+    listen_to_keyboard: bool,
+    place: Placement,
+) -> Result<Option<usize>> {
     unsafe {
         let mut anchor = POINT::default();
         GetCursorPos(&mut anchor)?;
+        if let Some(point) = place.anchor {
+            anchor = point;
+        }
         // La barra se oculta al perder el foco. El menú de bandeja recibe mouse/teclado
         // sin activarse: Explorer conserva el foco sin cambiar la preferencia de autoocultar.
         let focus = if from_tray {
@@ -840,11 +981,17 @@ fn run(items: Vec<Item>, from_tray: bool, listen_to_keyboard: bool) -> Result<Op
                 dwrite,
                 font,
                 label_font,
+                island: place.island,
             })
         });
         with_state(|st| {
             relayout(st);
             render(st);
+            #[cfg(test)]
+            if let Some(path) = CAPTURE.with(|c| c.borrow_mut().take()) {
+                save_capture(st, &path);
+                st.done = Some(None);
+            }
         });
         MENU_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
         MENU_KEYBOARD.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -1096,6 +1243,19 @@ fn build(
                 text: add(dwrite, font, label, texts),
                 checked: *checked,
             },
+            Item::Choice {
+                id,
+                label,
+                icon,
+                checked,
+                radio,
+            } => Entry::Choice {
+                id: *id,
+                text: add(dwrite, font, label, texts),
+                icon: *icon,
+                checked: *checked,
+                radio: *radio,
+            },
             Item::Label(label) => Entry::Label {
                 text: add(dwrite, label_font, label, texts),
             },
@@ -1143,6 +1303,9 @@ fn text_width(entries: &[Entry], texts: &[Text], scale: f32, child: bool) -> f32
             Entry::Action { text, .. } | Entry::Label { text } | Entry::Slider { text, .. } => {
                 texts[*text].w / scale + indent + 2.0 * (PAD + TEXT_X) + RIGHT
             }
+            Entry::Choice { text, .. } => {
+                texts[*text].w / scale + indent + 2.0 * (PAD + TEXT_X) + RIGHT + CHOICE_ICON_SPACE
+            }
             Entry::Separator => 0.0,
             Entry::Group { text, .. } => texts[*text].w / scale + 2.0 * (PAD + TEXT_X) + RIGHT,
             Entry::DeviceStatus { text, status, .. } => {
@@ -1166,6 +1329,7 @@ fn relayout(st: &mut State) {
             RowKind::Separator => SEPARATOR_H,
             RowKind::Label => LABEL_H,
             RowKind::Slider { .. } => SLIDER_H,
+            RowKind::Choice { .. } => CHOICE_H,
             _ => ROW_H,
         };
         rows.push(Row {
@@ -1200,6 +1364,23 @@ fn relayout(st: &mut State) {
                 RowKind::Action {
                     id: *id,
                     checked: *checked,
+                },
+                Some(*text),
+                false,
+                &mut rows,
+            ),
+            Entry::Choice {
+                id,
+                text,
+                icon,
+                checked,
+                radio,
+            } => push(
+                RowKind::Choice {
+                    id: *id,
+                    icon: *icon,
+                    checked: *checked,
+                    radio: *radio,
                 },
                 Some(*text),
                 false,
@@ -1309,10 +1490,16 @@ fn render(st: &mut State) {
     };
     // Cuerpo gris oscuro (más claro que la isla, para que se lea mejor), con un borde tenue
     // para separarlo de fondos oscuros.
-    paint.set_color_rgba8(44, 44, 48, 250);
-    fill_rounded_rect(pixmap, &paint, 0.0, 0.0, w, h, RADIUS * s);
-    paint.set_color_rgba8(255, 255, 255, 34);
-    if let Some(border) = rounded_rect_path(0.5, 0.5, w - 1.0, h - 1.0, RADIUS * s - 0.5) {
+    // Los menús de la isla van negros como ella, con las esquinas más redondas.
+    let radius = if st.island { 16.0 } else { RADIUS } * s;
+    if st.island {
+        paint.set_color_rgba8(14, 14, 16, 252);
+    } else {
+        paint.set_color_rgba8(44, 44, 48, 250);
+    }
+    fill_rounded_rect(pixmap, &paint, 0.0, 0.0, w, h, radius);
+    paint.set_color_rgba8(255, 255, 255, if st.island { 26 } else { 34 });
+    if let Some(border) = rounded_rect_path(0.5, 0.5, w - 1.0, h - 1.0, radius - 0.5) {
         stroke_path(pixmap, &paint, &border, 1.0);
     }
 
@@ -1326,10 +1513,28 @@ fn render(st: &mut State) {
                 fill_rounded_rect(pixmap, &paint, x, cy - 0.5, w - 2.0 * x, 1.0, 0.0);
             }
             kind => {
-                if (st.hover == Some(i) && kind.selectable())
-                    || matches!(kind, RowKind::Group { open: true, .. })
-                {
+                let hovered = st.hover == Some(i) && kind.selectable();
+                if hovered || matches!(kind, RowKind::Group { open: true, .. }) {
                     paint.set_color_rgba8(255, 255, 255, 30);
+                    fill_rounded_rect(
+                        pixmap,
+                        &paint,
+                        PAD * s,
+                        y0,
+                        w - 2.0 * PAD * s,
+                        rh,
+                        ROW_RADIUS * s,
+                    );
+                } else if matches!(
+                    kind,
+                    RowKind::Choice {
+                        checked: true,
+                        radio: true,
+                        ..
+                    }
+                ) {
+                    // La opción elegida queda resaltada, más tenue que el mouse.
+                    paint.set_color_rgba8(255, 255, 255, 14);
                     fill_rounded_rect(
                         pixmap,
                         &paint,
@@ -1399,9 +1604,31 @@ fn render(st: &mut State) {
                         5.0 * s,
                     );
                 }
+                if let RowKind::Choice {
+                    icon,
+                    checked,
+                    radio,
+                    ..
+                } = kind
+                {
+                    if checked || !radio {
+                        paint.set_color_rgba8(255, 255, 255, 255);
+                    } else {
+                        paint.set_color_rgba8(170, 170, 178, 255);
+                    }
+                    crate::island::draw_notice_icon(
+                        pixmap,
+                        &paint,
+                        icon,
+                        (PAD + TEXT_X + 8.0) * s,
+                        cy,
+                        0.62 * s,
+                    );
+                }
                 let mut pb = PathBuilder::new();
                 match kind {
-                    RowKind::Action { checked: true, .. } => {
+                    RowKind::Action { checked: true, .. }
+                    | RowKind::Choice { checked: true, .. } => {
                         paint.set_color_rgba8(255, 255, 255, 255);
                         pb.move_to(cx - 4.5 * s, cy);
                         pb.line_to(cx - 1.5 * s, cy + 3.0 * s);
@@ -1449,6 +1676,11 @@ fn render(st: &mut State) {
                 let indent = if row.child { CHILD_INDENT } else { 0.0 }
                     + if status.is_some() {
                         DEVICE_ICON_SPACE
+                    } else {
+                        0.0
+                    }
+                    + if matches!(row.kind, RowKind::Choice { .. }) {
+                        CHOICE_ICON_SPACE
                     } else {
                         0.0
                     };
@@ -1577,7 +1809,7 @@ fn dispatch(st: &mut State, id: usize) {
 /// Elige la fila `i`: una opción termina el menú o lo mantiene abierto según `MenuAction`; un grupo se despliega o se pliega.
 fn activate(st: &mut State, i: usize) {
     match st.rows.get(i).map(|r| r.kind) {
-        Some(RowKind::Action { id, .. }) => {
+        Some(RowKind::Action { id, .. }) | Some(RowKind::Choice { id, .. }) => {
             dispatch(st, id);
         }
         Some(RowKind::Group { index, .. }) => {
@@ -1967,6 +2199,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if matches!(event, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
             && panel_at(info.pt).is_none()
         {
+            if let Ok(mut at) = CLOSED_BY_CLICK.lock() {
+                *at = Some(std::time::Instant::now());
+            }
             unsafe {
                 let _ = PostMessageW(Some(HWND(root as _)), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
@@ -2554,6 +2789,7 @@ mod tests {
                 vec![Item::Label("Menú desde iconos ocultos".into())],
                 true,
                 true,
+                Placement::default(),
             )
             .unwrap();
             driver.join().unwrap();
@@ -2625,6 +2861,7 @@ mod tests {
             vec![Item::Label("Prueba de foco sin gancho de teclado".into())],
             true,
             false,
+            Placement::default(),
         )
         .unwrap();
         driver.join().unwrap();

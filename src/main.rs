@@ -127,6 +127,8 @@ const WATER_TIMER: usize = 11;
 /// (la letra deja pasar el mouse, así que no recibe sus mensajes).
 const NEAR_TIMER: usize = 12;
 const NEAR_MS: u32 = 120;
+/// Un clic en el botón de la salida de audio que cerró su menú hace menos que esto no lo reabre.
+const OUTPUT_RECLICK: Duration = Duration::from_millis(500);
 /// Una pausa entre versos más larga que esto muestra la cuenta hasta el próximo.
 const INSTRUMENTAL_SECS: f32 = 6.0;
 /// Tanto antes de que empiece, la pausa deja ver el próximo verso, sin cantar todavía.
@@ -2482,7 +2484,12 @@ impl App {
             Some(Hit::Cover) => media::next_session(),
             Some(Hit::Battery) | None => {}
             Some(Hit::Update) => return Deferred::Update(self.update.clone()),
-            Some(Hit::Output) => return Deferred::IslandMenu,
+            // Con el menú abierto, el clic en el botón lo cierra al apretar: al soltar no debe
+            // volver a abrirlo.
+            Some(Hit::Output) if !menu::closed_by_click(OUTPUT_RECLICK) => {
+                return Deferred::OutputMenu
+            }
+            Some(Hit::Output) => {}
             Some(Hit::Quick(workspace::Quick::Timer)) => self.select_page(workspace::Page::Timer),
             Some(Hit::Quick(workspace::Quick::Share)) => self.select_page(workspace::Page::Share),
             Some(Hit::Quick(workspace::Quick::Water)) => {
@@ -3465,12 +3472,16 @@ enum Deferred {
     None,
     Share(workspace::ShareAction),
     Update(Option<update::Update>),
-    IslandMenu,
+    /// El botón de la salida de audio: solo las salidas.
+    OutputMenu,
 }
 
-/// Clic derecho sobre la isla, o el botón de la salida de audio: el menú de la isla.
-fn show_island_menu(hwnd: HWND) {
+/// Clic derecho sobre la isla: el menú de la isla. El botón de la salida de audio
+/// (`outputs_only`) abre solo las salidas.
+fn show_island_menu(hwnd: HWND, outputs_only: bool) {
     let mut app_id = None;
+    let mut default_name = None;
+    let mut anchor = None;
     let mut is_centered = true;
     let mut pinned_expanded = false;
     let mut water = None;
@@ -3480,6 +3491,23 @@ fn show_island_menu(hwnd: HWND) {
         app.tray_menu_open = true;
         if (app.visible || app.edge_strip()) && app.notice.is_none() {
             app_id = app.media.as_ref().map(|m| m.app_id.clone());
+            default_name = app.audio_device.clone();
+            if outputs_only {
+                // Debajo del botón, alineado con su borde izquierdo.
+                let bounds = island::backdrop_geometry(
+                    app.surface.width as f32,
+                    app.max_surface_height as f32,
+                    app.scale,
+                    app.spring.value,
+                    app.presence.value,
+                    app.shape(),
+                );
+                let (x, y) = workspace::output_anchor(bounds, app.scale, &app.layout());
+                anchor = Some(POINT {
+                    x: app.pos.x + x.round() as i32,
+                    y: app.pos.y + y.round() as i32,
+                });
+            }
             is_centered = app.settings.offset_x == 0;
             pinned_expanded = app.settings.pinned_expanded;
         }
@@ -3492,9 +3520,12 @@ fn show_island_menu(hwnd: HWND) {
     open_island_menu(
         hwnd,
         app_id.as_deref(),
+        default_name.as_deref(),
         is_centered,
         pinned_expanded,
         water.as_deref(),
+        outputs_only,
+        anchor,
     );
     with_app(|app| {
         app.tray_menu_open = false;
@@ -3510,13 +3541,19 @@ fn show_island_menu(hwnd: HWND) {
 
 /// Menú contextual sobre la isla: opciones de salida de audio y centrar en la pantalla.
 /// Va fuera de `with_app`: el menú corre su propio bucle de mensajes.
+#[allow(clippy::too_many_arguments)]
 fn open_island_menu(
     hwnd: HWND,
     app_id: Option<&str>,
+    default_name: Option<&str>,
     is_centered: bool,
     pinned_expanded: bool,
     water: Option<&str>,
+    outputs_only: bool,
+    anchor: Option<POINT>,
 ) {
+    // Las salidas se consultan solo para su menú: el clic derecho ya no las muestra.
+    let app_id = app_id.filter(|_| outputs_only);
     let (label, pids, outputs, unavailable) = if let Some(app_id) = app_id {
         let label = audio::app_label(app_id);
         let pids = audio::app_pids(app_id);
@@ -3544,15 +3581,18 @@ fn open_island_menu(
     } else {
         None
     };
-    let Some(choice) = tray::show_island_menu(
-        label.as_deref(),
-        &outputs,
-        current.as_deref(),
+    let Some(choice) = tray::show_island_menu(tray::IslandMenu {
+        app: label.as_deref(),
+        outputs: &outputs,
+        current: current.as_deref(),
         unavailable,
+        default_name,
         is_centered,
         pinned_expanded,
         water,
-    ) else {
+        outputs_only,
+        anchor,
+    }) else {
         return;
     };
     match choice {
@@ -3717,6 +3757,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
+            // Sobre un botón, el segundo clic es otro clic: abrir y cerrar seguido un menú, o
+            // pasar dos canciones. Solo el doble clic sobre el fondo centra la isla.
+            let (x, y) = mouse_pos(lparam);
+            let mut on_control = false;
+            with_app(|app| on_control = app.hit_at(x, y).is_some());
+            if on_control {
+                return wndproc(hwnd, WM_LBUTTONDOWN, wparam, lparam);
+            }
             with_app(|app| {
                 app.centering_double_click = true;
                 // La isla puede alejarse del puntero al centrarse; recibe igualmente el UP.
@@ -3817,14 +3865,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             match deferred {
                 Deferred::Share(action) => share_ui::perform(hwnd, action),
                 Deferred::Update(pending) => apply_update(pending.as_ref()),
-                Deferred::IslandMenu => show_island_menu(hwnd),
+                Deferred::OutputMenu => show_island_menu(hwnd, true),
                 Deferred::None => {}
             }
             LRESULT(0)
         }
         // Clic derecho sobre la isla: opciones de salida de audio y centrar en pantalla.
         WM_RBUTTONUP => {
-            show_island_menu(hwnd);
+            show_island_menu(hwnd, false);
             LRESULT(0)
         }
         WM_ANIM_TICK => {
