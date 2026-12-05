@@ -139,6 +139,19 @@ static MENU_MOUSE_HOOK: AtomicBool = AtomicBool::new(false);
 static SLIDER_HWND: AtomicIsize = AtomicIsize::new(0);
 static MENU_KEYBOARD: AtomicIsize = AtomicIsize::new(0);
 static PANELS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+/// Cuándo se cerró el menú por un clic afuera: si ese clic fue sobre el botón que lo abre, al
+/// soltarlo no debe volver a abrirlo.
+static CLOSED_BY_CLICK: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// El menú se acaba de cerrar con un clic afuera (hace menos de `within`). Lo consume: el
+/// clic siguiente ya abre normalmente.
+pub fn closed_by_click(within: std::time::Duration) -> bool {
+    CLOSED_BY_CLICK
+        .lock()
+        .ok()
+        .and_then(|mut at| at.take())
+        .is_some_and(|at| at.elapsed() <= within)
+}
 
 /// Acción que debe tomar el menú tras pulsar una opción.
 pub enum MenuAction {
@@ -2186,6 +2199,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if matches!(event, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
             && panel_at(info.pt).is_none()
         {
+            if let Ok(mut at) = CLOSED_BY_CLICK.lock() {
+                *at = Some(std::time::Instant::now());
+            }
             unsafe {
                 let _ = PostMessageW(Some(HWND(root as _)), WM_CLOSE, WPARAM(0), LPARAM(0));
             }

@@ -127,6 +127,8 @@ const WATER_TIMER: usize = 11;
 /// (la letra deja pasar el mouse, así que no recibe sus mensajes).
 const NEAR_TIMER: usize = 12;
 const NEAR_MS: u32 = 120;
+/// Un clic en el botón de la salida de audio que cerró su menú hace menos que esto no lo reabre.
+const OUTPUT_RECLICK: Duration = Duration::from_millis(500);
 /// Una pausa entre versos más larga que esto muestra la cuenta hasta el próximo.
 const INSTRUMENTAL_SECS: f32 = 6.0;
 /// Tanto antes de que empiece, la pausa deja ver el próximo verso, sin cantar todavía.
@@ -2482,7 +2484,12 @@ impl App {
             Some(Hit::Cover) => media::next_session(),
             Some(Hit::Battery) | None => {}
             Some(Hit::Update) => return Deferred::Update(self.update.clone()),
-            Some(Hit::Output) => return Deferred::OutputMenu,
+            // Con el menú abierto, el clic en el botón lo cierra al apretar: al soltar no debe
+            // volver a abrirlo.
+            Some(Hit::Output) if !menu::closed_by_click(OUTPUT_RECLICK) => {
+                return Deferred::OutputMenu
+            }
+            Some(Hit::Output) => {}
             Some(Hit::Quick(workspace::Quick::Timer)) => self.select_page(workspace::Page::Timer),
             Some(Hit::Quick(workspace::Quick::Share)) => self.select_page(workspace::Page::Share),
             Some(Hit::Quick(workspace::Quick::Water)) => {
