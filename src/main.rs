@@ -5161,91 +5161,8 @@ mod tests {
                 timer: true,
             },
         ];
-        for case in cases {
-            let mut surface = Surface::new(w, h).unwrap();
-            surface.clear(surface.full());
-            let shape = island::Shape {
-                lyrics: if case.lyrics { 1.0 } else { 0.0 },
-                empty_music: case.page == workspace::Page::Music && !case.media,
-                share: case.page == workspace::Page::Share,
-                timer: case.page == workspace::Page::Timer,
-                ..Default::default()
-            };
-            let indicators = island::Indicators {
-                battery: true,
-                ..Default::default()
-            };
-            let mut areas = island::draw(
-                &mut surface.pixmap,
-                scale,
-                1.0,
-                1.0,
-                shape,
-                case.media.then(|| player(true)),
-                indicators,
-                None,
-                None,
-                None,
-                0.0,
-                case.media.then(|| island::TimeInfo {
-                    current: "1:24".into(),
-                    remaining: "-2:01".into(),
-                }),
-                case.lyrics.then(|| island::LyricsInfo {
-                    lines: vec![
-                        (-1, "Verso anterior de la canción".into()),
-                        (0, "El verso que se canta ahora".into()),
-                        (1, "Y el verso que viene después".into()),
-                    ],
-                    shift: 0.0,
-                    sung: Some(12.0),
-                    status: None,
-                }),
-                false,
-                color,
-                case.page,
-            )
-            .unwrap();
-            let bounds = island::backdrop_geometry(w as f32, h as f32, scale, 1.0, 1.0, shape);
-            let view = workspace::View {
-                layout: workspace::Layout {
-                    page: case.page,
-                    empty_music: !case.media,
-                    indicators_w: island::indicators_width(indicators),
-                    output: case.media,
-                    sending: case.share.sending,
-                    failed: case.share.failed.is_some(),
-                    dragging: case.share.drag.is_some(),
-                    timer_running: case.timer,
-                },
-                output: "Audífonos (WH-1000XM4)",
-                share: case.share,
-                timer: case.timer.then(|| workspace::TimerView {
-                    clock: "12:34".into(),
-                    caption: "Temporizador".into(),
-                }),
-                water: "750 de 2000 ml".into(),
-                custom_minutes: 20,
-            };
-            let labels =
-                workspace::draw(&mut surface.pixmap, bounds, scale, 1.0, None, &view, color);
-            areas.labels.extend(labels);
-            surface.copy_to_dib();
-            text.draw(
-                surface.dib(),
-                w,
-                h,
-                (0, 0, w, h),
-                &areas,
-                if case.media {
-                    "Título de la canción"
-                } else {
-                    ""
-                },
-                if case.media { "Artista · Álbum" } else { "" },
-                0.0,
-            );
-            // BMP de 32 bits, de abajo hacia arriba, sobre un fondo gris de escritorio.
+        // BMP de 32 bits, de abajo hacia arriba, sobre un fondo gris de escritorio.
+        let save = |surface: &mut Surface, name: &str| {
             let mut file = Vec::new();
             let size = 54 + w * h * 4;
             file.extend(b"BM");
@@ -5268,8 +5185,115 @@ mod tests {
                     file.push(255);
                 }
             }
-            std::fs::write(dir.join(format!("{}.bmp", case.name)), file).unwrap();
+            std::fs::write(dir.join(format!("{name}.bmp")), file).unwrap();
+        };
+        for style in crate::settings::IslandStyle::ALL {
+            island::set_style(style);
+            let prefix = style.name().to_lowercase();
+            for case in &cases {
+                let mut surface = Surface::new(w, h).unwrap();
+                surface.clear(surface.full());
+                let shape = island::Shape {
+                    lyrics: if case.lyrics { 1.0 } else { 0.0 },
+                    empty_music: case.page == workspace::Page::Music && !case.media,
+                    share: case.page == workspace::Page::Share,
+                    timer: case.page == workspace::Page::Timer,
+                    ..Default::default()
+                };
+                let indicators = island::Indicators {
+                    battery: true,
+                    ..Default::default()
+                };
+                let mut areas = island::draw(
+                    &mut surface.pixmap,
+                    scale,
+                    1.0,
+                    1.0,
+                    shape,
+                    case.media.then(|| player(true)),
+                    indicators,
+                    None,
+                    None,
+                    None,
+                    0.0,
+                    case.media.then(|| island::TimeInfo {
+                        current: "1:24".into(),
+                        remaining: "-2:01".into(),
+                    }),
+                    case.lyrics.then(|| island::LyricsInfo {
+                        lines: vec![
+                            (-1, "Verso anterior de la canción".into()),
+                            (0, "El verso que se canta ahora".into()),
+                            (1, "Y el verso que viene después".into()),
+                        ],
+                        shift: 0.0,
+                        sung: Some(12.0),
+                        status: None,
+                    }),
+                    false,
+                    color,
+                    case.page,
+                )
+                .unwrap();
+                let bounds = island::backdrop_geometry(w as f32, h as f32, scale, 1.0, 1.0, shape);
+                let view = workspace::View {
+                    layout: workspace::Layout {
+                        page: case.page,
+                        empty_music: !case.media,
+                        indicators_w: island::indicators_width(indicators),
+                        output: case.media,
+                        sending: case.share.sending,
+                        failed: case.share.failed.is_some(),
+                        dragging: case.share.drag.is_some(),
+                        timer_running: case.timer,
+                    },
+                    output: "Audífonos (WH-1000XM4)",
+                    share: case.share,
+                    timer: case.timer.then(|| workspace::TimerView {
+                        clock: "12:34".into(),
+                        caption: "Temporizador".into(),
+                    }),
+                    water: "750 de 2000 ml".into(),
+                    custom_minutes: 20,
+                };
+                let labels =
+                    workspace::draw(&mut surface.pixmap, bounds, scale, 1.0, None, &view, color);
+                areas.labels.extend(labels);
+                surface.copy_to_dib();
+                text.draw(
+                    surface.dib(),
+                    w,
+                    h,
+                    (0, 0, w, h),
+                    &areas,
+                    if case.media {
+                        "Título de la canción"
+                    } else {
+                        ""
+                    },
+                    if case.media { "Artista · Álbum" } else { "" },
+                    0.0,
+                );
+                save(&mut surface, &format!("{prefix}-{}", case.name));
+            }
+            // En reposo, con una carátula lisa del color de las barras.
+            let mut cover = tiny_skia::Pixmap::new(64, 64).unwrap();
+            cover.fill(tiny_skia::Color::from_rgba8(217, 130, 91, 255));
+            let mut surface = Surface::new(w, h).unwrap();
+            surface.clear(surface.full());
+            island::draw_edge_strip(
+                &mut surface.pixmap,
+                scale,
+                Some(0.41),
+                [240, 160, 112],
+                false,
+                Some(&cover),
+                true,
+            );
+            surface.copy_to_dib();
+            save(&mut surface, &format!("{prefix}-reposo"));
         }
+        island::set_style(crate::settings::IslandStyle::Card);
     }
 
     /// Mide un cuadro completo de la isla expandida con letra: fondo, textos y versos
