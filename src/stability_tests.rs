@@ -754,8 +754,9 @@ fn isla_entra_y_sale_de_pantalla_completa(abierta: bool, fijada: bool) {
             assert!(island_open, "fijada, la isla debe volver abierta");
             assert!(expanded, "fijada, la isla debe volver extendida");
         } else {
+            // La letra se proyecta solo con la isla escondida en el borde.
             assert!(
-                before.iter().any(|c| c.ends_with("Letra")),
+                abierta || before.iter().any(|c| c.ends_with("Letra")),
                 "la letra debía estar proyectada: {before:?}"
             );
             assert!(

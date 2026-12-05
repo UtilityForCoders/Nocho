@@ -24,6 +24,39 @@ pub fn data_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|base| std::path::PathBuf::from(base).join(DATA_DIR))
 }
 
+/// Diseño de la isla: cómo se ve en reposo y abierta. Se elige en Configuración › Apariencia.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IslandStyle {
+    /// Tarjeta flotante con pestañas y letra; en reposo, la línea del borde.
+    #[default]
+    Card,
+    /// Negra y pegada al borde superior, como el notch de una pantalla.
+    Notch,
+    /// Píldora negra flotante que, en reposo, muestra lo que suena.
+    Bubble,
+}
+
+impl IslandStyle {
+    pub const ALL: [Self; 3] = [Self::Card, Self::Notch, Self::Bubble];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Card => "Tarjeta",
+            Self::Notch => "Notch",
+            Self::Bubble => "Burbuja",
+        }
+    }
+
+    /// Negra y opaca: el desenfoque del fondo no se aplica.
+    pub fn opaque(self) -> bool {
+        matches!(self, Self::Notch | Self::Bubble)
+    }
+
+    fn from_u32(value: u32) -> Self {
+        Self::ALL.get(value as usize).copied().unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct IslandColor(pub [u8; 3]);
 
@@ -80,6 +113,7 @@ impl IslandColor {
 #[derive(Clone)]
 pub struct Settings {
     pub island_color: IslandColor,
+    pub island_style: IslandStyle,
     /// Pantalla elegida (nombre de dispositivo, como "\\.\DISPLAY2"); vacío = la principal.
     pub monitor: String,
     /// Se esconde mientras hay una app a pantalla completa.
@@ -136,6 +170,7 @@ impl Settings {
         let lyrics = read_dword(w!("Lyrics")).is_some_and(|v| v != 0);
         Self {
             island_color: IslandColor::load(),
+            island_style: IslandStyle::from_u32(read_dword(w!("IslandStyle")).unwrap_or(0)),
             monitor: read_string(w!("Monitor")).unwrap_or_default(),
             hide_fullscreen: read_dword(w!("HideFullscreen")).is_none_or(|v| v != 0),
             notices: read_dword(w!("Notices")).is_none_or(|v| v != 0),
@@ -169,6 +204,7 @@ impl Settings {
 
     pub fn save(&self) {
         write_dword(w!("IslandColorRgb"), self.island_color.rgb());
+        write_dword(w!("IslandStyle"), self.island_style as u32);
         write_string(w!("Monitor"), &self.monitor);
         write_dword(w!("HideFullscreen"), self.hide_fullscreen as u32);
         write_dword(w!("Notices"), self.notices as u32);

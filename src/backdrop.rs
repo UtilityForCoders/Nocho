@@ -728,7 +728,21 @@ mod tests {
                 .unwrap();
             let mut projector = crate::projector::Projector::new(1.0).unwrap();
             for _ in 0..10 {
-                projector.render(Some("TEST"), None, 400, 242, true, 24);
+                projector.render(&crate::projector::Frame {
+                    content: Some(crate::projector::Content::Verse {
+                        text: "TEST",
+                        sung: None,
+                    }),
+                    cx: 400,
+                    top: 242,
+                    translucent: true,
+                    blur_radius: 24,
+                    cover: None,
+                    accent: [255, 255, 255],
+                    progress: None,
+                    playing: true,
+                    near: false,
+                });
                 // Equivalente a `App::raise`: no debe dejar el fondo por encima de la letra.
                 SetWindowPos(
                     content,
