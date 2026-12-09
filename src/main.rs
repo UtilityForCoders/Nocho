@@ -123,10 +123,6 @@ const BATTERY_HOVER_TIMER: usize = 10;
 const BATTERY_HOVER_MS: u32 = 450;
 /// Recordatorio de tomar agua, cada tantos minutos como diga el ajuste.
 const WATER_TIMER: usize = 11;
-/// Mientras se ve la letra con la isla escondida, mira cada tanto si el mouse se acerca a ella
-/// (la letra deja pasar el mouse, así que no recibe sus mensajes).
-const NEAR_TIMER: usize = 12;
-const NEAR_MS: u32 = 120;
 /// Un clic en el botón de la salida de audio que cerró su menú hace menos que esto no lo reabre.
 const OUTPUT_RECLICK: Duration = Duration::from_millis(500);
 /// Una pausa entre versos más larga que esto muestra la cuenta hasta el próximo.
@@ -626,10 +622,6 @@ struct App {
     audio_notice_pending: Option<PendingAudioNotice>,
     share_notice_pending: Option<(String, String)>,
     tray_menu_open: bool,
-    /// El mouse está cerca de la píldora de la letra: se aclara para dejar ver lo de abajo.
-    lyric_near: bool,
-    /// Corre `NEAR_TIMER`, que mira dónde está el mouse mientras se ve la letra.
-    near_timer: bool,
     /// Nombre de la salida de audio actual, para avisar solo cuando de verdad cambia.
     audio_device: Option<String>,
     /// Cuenta en marcha: temporizador, cronómetro o fase del Pomodoro.
@@ -735,8 +727,6 @@ impl App {
             audio_notice_pending: None,
             share_notice_pending: None,
             tray_menu_open: false,
-            lyric_near: false,
-            near_timer: false,
             audio_device: None,
             timer: None,
             water: water::Water::load(),
@@ -1603,22 +1593,6 @@ impl App {
         self.start_animation();
         self.update_visibility();
         self.redraw();
-    }
-
-    /// El mouse se acercó a la letra o se alejó de ella: se aclara o vuelve a verse.
-    fn check_lyric_near(&mut self) {
-        let mut point = POINT::default();
-        if unsafe { GetCursorPos(&mut point) }.is_err() {
-            return;
-        }
-        let near = self
-            .projector
-            .as_ref()
-            .is_some_and(|p| p.is_near(point.x, point.y));
-        if near != self.lyric_near {
-            self.lyric_near = near;
-            self.redraw();
-        }
     }
 
     /// Previsualiza la intensidad sin cambiar la decisión de activar el desenfoque.
@@ -2988,6 +2962,9 @@ impl App {
         let mut projecting = false;
         if content.is_some() && self.projector.is_none() {
             self.projector = Projector::new(self.scale).ok();
+            if let Some(projector) = self.projector.as_ref() {
+                projector.send_clicks_to(self.hwnd);
+            }
         }
         let hide_projector = self.hidden_by_fullscreen();
         if let Some(projector) = self.projector.as_mut() {
@@ -3011,27 +2988,8 @@ impl App {
                         .map_or([255, 255, 255], |c| c.accent),
                     progress: media.and_then(|m| m.timeline.map(|t| t.progress(m.playing))),
                     playing: media.is_some_and(|m| m.playing),
-                    near: self.lyric_near,
                 });
             }
-        }
-        // Mientras se ve la letra, se mira cada tanto dónde está el mouse; sin letra, nada.
-        let shown = self
-            .projector
-            .as_ref()
-            .is_some_and(|p| p.bottom().is_some());
-        if shown != self.near_timer {
-            unsafe {
-                if shown {
-                    SetTimer(Some(self.hwnd), NEAR_TIMER, NEAR_MS, None);
-                } else {
-                    let _ = KillTimer(Some(self.hwnd), NEAR_TIMER);
-                }
-            }
-            self.near_timer = shown;
-        }
-        if !shown {
-            self.lyric_near = false;
         }
         if !projecting
             && timer_text.is_none()
@@ -3716,6 +3674,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             share_ui::on_event(hwnd);
             LRESULT(0)
         }
+        // Clic en la píldora de la letra: con la isla escondida debajo solo queda la línea, así
+        // que se abre como con un clic en ella.
+        projector::WM_PROJECTOR_CLICK => {
+            with_app(|app| {
+                if app.notice.is_some() || app.hidden_by_fullscreen() {
+                    return;
+                }
+                app.reveal();
+                app.set_hovered(true);
+                app.update_expansion();
+            });
+            LRESULT(0)
+        }
         notice_card::WM_NOTICE_CARD_CLICK => {
             with_app(|app| app.clear_notice_card());
             share_ui::open_received(hwnd);
@@ -3925,10 +3896,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_TIMER if wparam.0 == COUNTDOWN_TIMER => {
             with_app(|app| app.timer_done());
-            LRESULT(0)
-        }
-        WM_TIMER if wparam.0 == NEAR_TIMER => {
-            with_app(|app| app.check_lyric_near());
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == WATER_TIMER => {

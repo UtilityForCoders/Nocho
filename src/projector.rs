@@ -6,10 +6,11 @@
 //! Cada verso nuevo sube unos píxeles y aparece mientras el anterior sube y se apaga, siempre
 //! dentro de la píldora, que se ajusta a su largo con el mismo resorte de la isla. Un verso
 //! largo va en una sola línea que avanza con lo cantado. En las partes sin voz muestra cuánto
-//! falta para el próximo verso, y con el mouse cerca se aclara para dejar ver lo de abajo.
+//! falta para el próximo verso.
 //!
-//! Es una ventana aparte, layered y transparente al mouse (`WS_EX_TRANSPARENT`): los clics la
-//! atraviesan y llegan a la isla de abajo.
+//! Es una ventana aparte y layered: solo recibe clics donde está pintada la píldora. Debajo
+//! de ella la isla escondida es apenas una línea, así que un clic en la píldora le avisa a la
+//! isla (`WM_PROJECTOR_CLICK`) para que se abra, igual que un clic en la línea.
 
 use std::time::Instant;
 
@@ -38,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow, GetWindowRect,
     RegisterClassExW, ShowWindow, UpdateLayeredWindow, HDWP, HWND_TOPMOST, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::island::{
@@ -74,10 +75,6 @@ const RISE: f32 = 6.0;
 const FADE_SECS: f32 = 0.3;
 /// Degradado que borra los bordes de un verso largo mientras avanza.
 const EDGE_FADE: f32 = 22.0;
-/// Con el mouse cerca la píldora queda así de visible.
-const NEAR_ALPHA: f32 = 0.2;
-/// Distancia a la píldora que cuenta como "cerca".
-const NEAR_DISTANCE: f32 = 24.0;
 
 /// Lo que muestra la píldora.
 #[derive(Clone, Copy)]
@@ -101,8 +98,6 @@ pub struct Frame<'a> {
     pub accent: [u8; 3],
     pub progress: Option<f32>,
     pub playing: bool,
-    /// El mouse está cerca: se aclara para dejar ver lo de abajo.
-    pub near: bool,
 }
 
 /// Verso maquetado en una sola línea (medidas en píxeles físicos).
@@ -131,8 +126,6 @@ pub struct Projector {
     since: Instant,
     /// 0 = escondido, 1 = a la vista.
     presence: Spring,
-    /// 1 = normal; `NEAR_ALPHA` con el mouse cerca.
-    dim: Spring,
     /// Ancho de la píldora (píxeles físicos), con resorte para ajustarse a cada verso.
     width: Spring,
     shown: bool,
@@ -148,24 +141,31 @@ pub struct Projector {
 }
 
 impl Projector {
+    /// La isla a la que se avisa cuando se hace clic en la píldora.
+    pub fn send_clicks_to(&self, island: HWND) {
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                self.hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                island.0 as isize,
+            );
+        }
+    }
+
     pub fn new(scale: f32) -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?;
             let class = w!("NochoLetra");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(passthrough_proc),
+                lpfnWndProc: Some(projector_proc),
                 hInstance: instance.into(),
                 lpszClassName: class,
                 ..Default::default()
             };
             RegisterClassExW(&wc);
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class,
                 w!("Letra de Nocho"),
                 WS_POPUP,
@@ -207,7 +207,6 @@ impl Projector {
                 offset: 0.0,
                 since: Instant::now(),
                 presence: Spring::new(0.0, 260.0, 22.0),
-                dim: Spring::new(1.0, 260.0, 26.0),
                 width: Spring::new(0.0, 260.0, 24.0),
                 shown: false,
                 last_frame: Instant::now(),
@@ -229,19 +228,8 @@ impl Projector {
     }
 
     /// Tapa lo que queda de la isla en el borde: la isla dibuja ahí solo la zona del mouse.
-    /// Con el mouse cerca (aclarada) la isla vuelve a verse debajo.
     pub fn covers(&self) -> bool {
-        self.shown && self.presence.value > 0.6 && self.dim.value > 0.6
-    }
-
-    /// El punto (píxeles de pantalla) está sobre la píldora o cerca de ella.
-    pub fn is_near(&self, x: i32, y: i32) -> bool {
-        let Some((rx, ry, rw, rh)) = self.rect.filter(|_| self.shown) else {
-            return false;
-        };
-        let d = NEAR_DISTANCE * self.scale;
-        let (x, y) = (x as f32, y as f32);
-        x >= rx - d && x <= rx + rw + d && y >= ry - d && y <= ry + rh + d
+        self.shown && self.presence.value > 0.6
     }
 
     /// Oculta de inmediato, incluso si se detiene el temporizador por pantalla completa.
@@ -370,10 +358,7 @@ impl Projector {
         }
         self.presence
             .set_target(if frame.content.is_some() { 1.0 } else { 0.0 });
-        self.dim
-            .set_target(if frame.near { NEAR_ALPHA } else { 1.0 });
         let mut moving = self.presence.step(dt);
-        moving |= self.dim.step(dt);
         moving |= self.width.step(dt);
         let fade = (self.since.elapsed().as_secs_f32() / FADE_SECS).min(1.0);
         moving |= fade < 1.0;
@@ -532,7 +517,7 @@ impl Projector {
             .map_or(-1.0, |p| (p.clamp(0.0, 1.0) * w).round());
 
         let position = (window_x, frame.top);
-        let alpha = self.presence.value.clamp(0.0, 1.0) * self.dim.value.clamp(0.0, 1.0);
+        let alpha = self.presence.value.clamp(0.0, 1.0);
         let key = (
             [
                 w.round(),
@@ -1010,12 +995,33 @@ fn verse_format(dwrite: &IDWriteFactory, scale: f32) -> Result<IDWriteTextFormat
 }
 
 /// La ventana no recibe el mouse ni el teclado: todo va a `DefWindowProcW`.
-extern "system" fn passthrough_proc(
+/// Clic en la píldora: se avisa a la isla guardada con `Projector::send_clicks_to`.
+pub const WM_PROJECTOR_CLICK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 22;
+
+extern "system" fn projector_proc(
     hwnd: HWND,
     msg: u32,
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, PostMessageW, GWLP_USERDATA, WM_LBUTTONUP,
+    };
+    if msg == WM_LBUTTONUP {
+        let island = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+        if island != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(island as *mut core::ffi::c_void)),
+                    WM_PROJECTOR_CLICK,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -1036,7 +1042,6 @@ mod tests {
             accent: [240, 160, 112],
             progress: Some(0.4),
             playing: true,
-            near: false,
         }
     }
 
@@ -1131,19 +1136,6 @@ mod tests {
             "la cuenta no se anima cada segundo"
         );
 
-        // Con el mouse cerca se aclara y deja de tapar la isla.
-        assert!(projector.covers());
-        let mut near = frame(second, -31900, -31980, false);
-        near.near = true;
-        for _ in 0..60 {
-            projector.last_frame = Instant::now() - Duration::from_millis(16);
-            projector.render(&near);
-        }
-        assert!(
-            !projector.covers(),
-            "aclarada, la isla de abajo vuelve a verse"
-        );
-
         projector.set_scale(1.25);
         assert!(
             projector.drawn.is_none(),
@@ -1167,7 +1159,7 @@ mod tests {
         let mut cover = Pixmap::new(64, 64).unwrap();
         cover.fill(Color::from_rgba8(217, 130, 91, 255));
         let long = "We were dancing all night long under the city lights until the morning came";
-        let cases: [(&str, Content, Option<Content>, f32); 5] = [
+        let cases: [(&str, Content, Option<Content>, f32); 4] = [
             (
                 "verso",
                 Content::Verse {
@@ -1207,15 +1199,6 @@ mod tests {
                 None,
                 1.0,
             ),
-            (
-                "cerca",
-                Content::Verse {
-                    text: "Can you feel it, make it real",
-                    sung: Some(16.0),
-                },
-                None,
-                1.0,
-            ),
         ];
         for style in IslandStyle::ALL {
             crate::island::set_style(style);
@@ -1228,14 +1211,11 @@ mod tests {
                 f.content = Some(content);
                 projector.render(&f);
                 projector.since = Instant::now() - Duration::from_secs_f32(FADE_SECS * fade);
-                if name == "cerca" {
-                    projector.dim.reset(NEAR_ALPHA);
-                }
                 projector.drawn = None;
                 projector.render(&f);
                 let (w, h) = (projector.surface.width, projector.surface.height);
                 let dib = projector.surface.dib().to_vec();
-                let alpha = projector.presence.value * projector.dim.value;
+                let alpha = projector.presence.value;
                 let mut file = Vec::new();
                 let size = 54 + w * h * 4;
                 file.extend(b"BM");
