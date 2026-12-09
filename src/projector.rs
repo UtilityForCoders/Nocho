@@ -8,8 +8,9 @@
 //! largo va en una sola línea que avanza con lo cantado. En las partes sin voz muestra cuánto
 //! falta para el próximo verso, y con el mouse cerca se aclara para dejar ver lo de abajo.
 //!
-//! Es una ventana aparte, layered y transparente al mouse (`WS_EX_TRANSPARENT`): los clics la
-//! atraviesan y llegan a la isla de abajo.
+//! Es una ventana aparte y layered: solo recibe clics donde está pintada la píldora. Debajo
+//! de ella la isla escondida es apenas una línea, así que un clic en la píldora le avisa a la
+//! isla (`WM_PROJECTOR_CLICK`) para que se abra, igual que un clic en la línea.
 
 use std::time::Instant;
 
@@ -38,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow, GetWindowRect,
     RegisterClassExW, ShowWindow, UpdateLayeredWindow, HDWP, HWND_TOPMOST, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::island::{
@@ -148,24 +149,31 @@ pub struct Projector {
 }
 
 impl Projector {
+    /// La isla a la que se avisa cuando se hace clic en la píldora.
+    pub fn send_clicks_to(&self, island: HWND) {
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                self.hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                island.0 as isize,
+            );
+        }
+    }
+
     pub fn new(scale: f32) -> Result<Self> {
         unsafe {
             let instance = GetModuleHandleW(None)?;
             let class = w!("NochoLetra");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(passthrough_proc),
+                lpfnWndProc: Some(projector_proc),
                 hInstance: instance.into(),
                 lpszClassName: class,
                 ..Default::default()
             };
             RegisterClassExW(&wc);
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 class,
                 w!("Letra de Nocho"),
                 WS_POPUP,
@@ -1010,12 +1018,33 @@ fn verse_format(dwrite: &IDWriteFactory, scale: f32) -> Result<IDWriteTextFormat
 }
 
 /// La ventana no recibe el mouse ni el teclado: todo va a `DefWindowProcW`.
-extern "system" fn passthrough_proc(
+/// Clic en la píldora: se avisa a la isla guardada con `Projector::send_clicks_to`.
+pub const WM_PROJECTOR_CLICK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 22;
+
+extern "system" fn projector_proc(
     hwnd: HWND,
     msg: u32,
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, PostMessageW, GWLP_USERDATA, WM_LBUTTONUP,
+    };
+    if msg == WM_LBUTTONUP {
+        let island = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+        if island != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(island as *mut core::ffi::c_void)),
+                    WM_PROJECTOR_CLICK,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        return LRESULT(0);
+    }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 

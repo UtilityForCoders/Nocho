@@ -2988,6 +2988,9 @@ impl App {
         let mut projecting = false;
         if content.is_some() && self.projector.is_none() {
             self.projector = Projector::new(self.scale).ok();
+            if let Some(projector) = self.projector.as_ref() {
+                projector.send_clicks_to(self.hwnd);
+            }
         }
         let hide_projector = self.hidden_by_fullscreen();
         if let Some(projector) = self.projector.as_mut() {
@@ -3714,6 +3717,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         share_ui::WM_SHARE_EVENT => {
             share_ui::on_event(hwnd);
+            LRESULT(0)
+        }
+        // Clic en la píldora de la letra: con la isla escondida debajo solo queda la línea, así
+        // que se abre como con un clic en ella.
+        projector::WM_PROJECTOR_CLICK => {
+            with_app(|app| {
+                if app.notice.is_some() || app.hidden_by_fullscreen() {
+                    return;
+                }
+                app.reveal();
+                app.set_hovered(true);
+                app.update_expansion();
+            });
             LRESULT(0)
         }
         notice_card::WM_NOTICE_CARD_CLICK => {
