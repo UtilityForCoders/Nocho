@@ -777,7 +777,6 @@ mod tests {
                     accent: [255, 255, 255],
                     progress: None,
                     playing: true,
-                    near: false,
                 });
                 // Equivalente a `App::raise`: no debe dejar el fondo por encima de la letra.
                 SetWindowPos(
