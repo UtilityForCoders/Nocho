@@ -8,7 +8,7 @@ use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectSource_Impl, IGraphicsEffect_Impl,
 };
 use windows::System::DispatcherQueueController;
-use windows::Win32::Foundation::{E_INVALIDARG, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, E_INVALIDARG, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::CLSID_D2D1GaussianBlur;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
@@ -23,9 +23,10 @@ use windows::Win32::System::WinRT::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow, GetWindow, RegisterClassW,
-    SetWindowPos, ShowWindow, GW_HWNDPREV, HDWP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WNDCLASSW, WS_DISABLED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, GW_HWNDPREV, HDWP, LWA_ALPHA,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, WNDCLASSW, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
@@ -223,8 +224,12 @@ impl Backdrop {
                 lpfnWndProc: Some(wndproc),
                 ..Default::default()
             });
+            // Transparente al mouse: `WS_EX_TRANSPARENT` solo deja pasar los clics junto con
+            // `WS_EX_LAYERED`. Sin ella, esta capa (deshabilitada) se quedaba con los clics; la
+            // del proyector de la letra queda encima de la isla y no dejaba tocarla.
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP
+                    | WS_EX_LAYERED
                     | WS_EX_NOACTIVATE
                     | WS_EX_TRANSPARENT
                     | WS_EX_TOOLWINDOW
@@ -242,6 +247,8 @@ impl Backdrop {
                 None,
             )?;
             let setup = (|| {
+                // Una ventana layered no se muestra hasta fijar su opacidad.
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
                 enable_host_backdrop(hwnd)?;
                 let interop: ICompositorDesktopInterop = compositor.cast()?;
                 let target = interop.CreateDesktopWindowTarget(hwnd, false)?;
@@ -517,6 +524,35 @@ mod tests {
         assert!(!unsafe { IsWindowVisible(backdrop.hwnd).as_bool() });
         assert!(!backdrop.shown);
         backdrop.hide();
+    }
+
+    #[test]
+    #[ignore = "requiere escritorio interactivo de Windows y compositor DWM"]
+    fn deja_pasar_los_clics_a_lo_que_tiene_debajo() {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        let mut backdrop = Backdrop::new().expect("host backdrop disponible");
+        // Encima de todo, como la capa del proyector de la letra sobre la isla.
+        backdrop
+            .update(
+                windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST,
+                (100, 100, 200, 60),
+                (0.0, 0.0, 200.0, 60.0, 20.0),
+                16,
+                1.0,
+            )
+            .expect("efecto gaussiano y ventana compuesta");
+        assert!(unsafe { IsWindowVisible(backdrop.hwnd).as_bool() });
+        let under = unsafe { WindowFromPoint(POINT { x: 200, y: 130 }) };
+        let root = unsafe { GetAncestor(under, GA_ROOT) };
+        backdrop.hide();
+        assert_ne!(
+            root, backdrop.hwnd,
+            "la capa de desenfoque no debe quedarse con el clic"
+        );
     }
 
     #[test]
